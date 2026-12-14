@@ -14,6 +14,8 @@
   C.origin = ORIGIN;
   const V = '__c02$';
   const cfg = self.__c02cfg || {};
+  // Privacy modes from the server. Without them, assume the most private ones.
+  const PRIV = Object.assign({ fp: true, cookies: false, seed: 0 }, cfg.privacy || {});
   const IS_WINDOW = typeof Window !== 'undefined' && self instanceof Window;
 
   const define = (obj, name, desc) => {
@@ -39,6 +41,333 @@
     });
   };
 
+  // ---------------------------------------------------------------- fingerprint protection
+  // Patched functions pass for native code: scripts that look for tampering see nothing, so
+  // "this browser lies" can't become a fingerprint of its own.
+  const NATIVE_NAMES = new WeakMap();
+  function hideOverrides(W) {
+    const F = W.Function && W.Function.prototype;
+    if (!F || NATIVE_NAMES.has(F.toString)) return;
+    const real = F.toString;
+    const toString = function toString() {
+      const name = typeof this === 'function' ? NATIVE_NAMES.get(this) : undefined;
+      return name === undefined ? real.call(this) : 'function ' + name + '() { [native code] }';
+    };
+    NATIVE_NAMES.set(toString, 'toString');
+    define(F, 'toString', { writable: true, value: toString });
+  }
+  // Makes the things trackers measure either generic (hardware, screen, languages, GPU name,
+  // client hints) or slightly noisy (canvas, audio). The noise is the same for a site for as
+  // long as the server runs, so repeated reads match (scripts check for that), but it
+  // differs between sites and between runs, so the readouts can't link you across them.
+  // Big canvases (games, editors) are left alone: fingerprinting uses small ones.
+  function protectFingerprint(W, host) {
+    hideOverrides(W);
+    // Like define(), but the new getter or function passes as native code.
+    const defineNative = (obj, name, desc) => {
+      if (desc.get) NATIVE_NAMES.set(desc.get, 'get ' + name);
+      if (typeof desc.value === 'function') NATIVE_NAMES.set(desc.value, name);
+      define(obj, name, desc);
+    };
+    let seed = (PRIV.seed ^ 0x9e3779b9) >>> 0;
+    for (let i = 0; i < host.length; i++) seed = Math.imul(seed ^ host.charCodeAt(i), 0x01000193) >>> 0;
+    const hash = (n) => {
+      let x = (seed ^ Math.imul(n, 0x9e3779b1)) >>> 0;
+      x = Math.imul(x ^ (x >>> 16), 0x45d9f3b) >>> 0;
+      x = Math.imul(x ^ (x >>> 16), 0x45d9f3b) >>> 0;
+      return (x ^ (x >>> 16)) >>> 0;
+    };
+    const getter = (proto, name, value) => {
+      if (!proto || !(name in proto)) return;
+      defineNative(proto, name, { enumerable: true, get: typeof value === 'function' ? value : () => value });
+    };
+
+    // Hardware and locale.
+    const NavProto = (W.Navigator || W.WorkerNavigator || {}).prototype;
+    const languages = Object.freeze(['en-US', 'en']);
+    getter(NavProto, 'hardwareConcurrency', 4);
+    getter(NavProto, 'deviceMemory', 8);
+    getter(NavProto, 'language', 'en-US');
+    getter(NavProto, 'languages', () => languages);
+    if (NavProto && 'getBattery' in NavProto) defineNative(NavProto, 'getBattery', { value: undefined, writable: true });
+    if (W.NetworkInformation) {
+      const NI = W.NetworkInformation.prototype;
+      getter(NI, 'rtt', 100);
+      getter(NI, 'downlink', 10);
+      getter(NI, 'effectiveType', '4g');
+      getter(NI, 'saveData', false);
+    }
+    // Client hints: only the low-detail values a site gets without asking.
+    if (W.NavigatorUAData && W.NavigatorUAData.prototype.getHighEntropyValues) {
+      const P = W.NavigatorUAData.prototype;
+      const real = P.getHighEntropyValues;
+      defineNative(P, 'getHighEntropyValues', {
+        writable: true,
+        value: function (hints) {
+          return real.call(this, hints).then((v) => {
+            const major = (b) => b.map((x) => ({ brand: x.brand, version: String(parseInt(x.version, 10) || 0) + '.0.0.0' }));
+            const out = { ...v };
+            if ('architecture' in out) out.architecture = 'x86';
+            if ('bitness' in out) out.bitness = '64';
+            if ('model' in out) out.model = '';
+            if ('platformVersion' in out) out.platformVersion = '10.0.0';
+            if ('wow64' in out) out.wow64 = false;
+            if ('formFactors' in out) out.formFactors = ['Desktop'];
+            if (out.fullVersionList) out.fullVersionList = major(out.fullVersionList);
+            if ('uaFullVersion' in out) out.uaFullVersion = String(parseInt(out.uaFullVersion, 10) || 0) + '.0.0.0';
+            return out;
+          });
+        },
+      });
+    }
+
+    // Screen: a common size (never smaller than the window).
+    if (W.Screen) {
+      const S = W.Screen.prototype;
+      const width = () => Math.max(1920, W.outerWidth || 0);
+      const height = () => Math.max(1080, W.outerHeight || 0);
+      getter(S, 'width', width);
+      getter(S, 'height', height);
+      getter(S, 'availWidth', width);
+      getter(S, 'availHeight', () => height() - 40);
+      getter(S, 'availLeft', 0);
+      getter(S, 'availTop', 0);
+      getter(S, 'colorDepth', 24);
+      getter(S, 'pixelDepth', 24);
+    }
+
+    // Camera and microphone IDs: the proxy's origin is shared by every site, so the IDs the
+    // browser hands out would be the same everywhere. Hide them until the site has permission.
+    if (W.MediaDevices && W.MediaDevices.prototype.enumerateDevices) {
+      const P = W.MediaDevices.prototype;
+      const real = P.enumerateDevices;
+      defineNative(P, 'enumerateDevices', {
+        writable: true,
+        value: function () {
+          return real.call(this).then((list) =>
+            list.map((d) => (d.label ? d : { deviceId: '', groupId: '', kind: d.kind, label: '', toJSON() { return { deviceId: '', groupId: '', kind: d.kind, label: '' }; } }))
+          );
+        },
+      });
+    }
+
+    // Canvas: flip the lowest bit of about 1 in 64 pixels' colour.
+    const MAX_NOISY = 1 << 20; // pixels
+    const noise = (data) => {
+      for (let p = 0, n = data.length >> 2; p < n; p++) {
+        const h = hash(p);
+        if ((h & 63) !== 0) continue;
+        const i = (p << 2) + ((h >>> 6) % 3);
+        if (data[(p << 2) + 3] !== 0) data[i] ^= 1;
+      }
+      return data;
+    };
+    const C2D = W.CanvasRenderingContext2D && W.CanvasRenderingContext2D.prototype;
+    const OC2D = W.OffscreenCanvasRenderingContext2D && W.OffscreenCanvasRenderingContext2D.prototype;
+    const realGetImageData = new Map(); // per context type, for our own reads
+    for (const P of [C2D, OC2D]) {
+      if (!P || !P.getImageData) continue;
+      const real = P.getImageData;
+      realGetImageData.set(P, real);
+      defineNative(P, 'getImageData', {
+        writable: true,
+        value: function (...args) {
+          const img = real.apply(this, args);
+          if (img.width * img.height <= MAX_NOISY) noise(img.data);
+          return img;
+        },
+      });
+    }
+    // Exports go through a noisy copy (works for WebGL canvases too).
+    const noisyCopy = (canvas) => {
+      const w = canvas.width;
+      const h = canvas.height;
+      if (!w || !h || w * h > MAX_NOISY) return null;
+      const copy = W.document ? W.document.createElement('canvas') : new W.OffscreenCanvas(w, h);
+      copy.width = w;
+      copy.height = h;
+      const ctx = copy.getContext('2d');
+      ctx.drawImage(canvas, 0, 0);
+      const img = (realGetImageData.get(Object.getPrototypeOf(ctx)) || ctx.getImageData).call(ctx, 0, 0, w, h);
+      ctx.putImageData(new W.ImageData(noise(img.data), w, h), 0, 0);
+      return copy;
+    };
+    if (W.HTMLCanvasElement) {
+      const P = W.HTMLCanvasElement.prototype;
+      const toDataURL = P.toDataURL;
+      const toBlob = P.toBlob;
+      defineNative(P, 'toDataURL', {
+        writable: true,
+        value: function (...args) {
+          let copy = null;
+          try {
+            copy = noisyCopy(this);
+          } catch {}
+          return toDataURL.apply(copy || this, args);
+        },
+      });
+      defineNative(P, 'toBlob', {
+        writable: true,
+        value: function (...args) {
+          let copy = null;
+          try {
+            copy = noisyCopy(this);
+          } catch {}
+          return toBlob.apply(copy || this, args);
+        },
+      });
+    }
+    if (W.OffscreenCanvas && W.OffscreenCanvas.prototype.convertToBlob) {
+      const P = W.OffscreenCanvas.prototype;
+      const convert = P.convertToBlob;
+      defineNative(P, 'convertToBlob', {
+        writable: true,
+        value: function (...args) {
+          let copy = null;
+          try {
+            copy = noisyCopy(this);
+          } catch {}
+          return convert.apply(copy || this, args);
+        },
+      });
+    }
+
+    // Text measuring (font fingerprinting): widths shift by a few millionths, per site.
+    if (W.TextMetrics) {
+      const scale = 1 + ((hash(7) % 2001) - 1000) * 1e-8;
+      for (const name of ['width', 'actualBoundingBoxLeft', 'actualBoundingBoxRight', 'actualBoundingBoxAscent', 'actualBoundingBoxDescent']) {
+        const d = Object.getOwnPropertyDescriptor(W.TextMetrics.prototype, name);
+        if (d && d.get) {
+          const real = d.get;
+          defineNative(W.TextMetrics.prototype, name, { enumerable: true, get: function () { return real.call(this) * scale; } });
+        }
+      }
+    }
+
+    // Installed fonts and keyboard layout are not shared.
+    if (typeof W.queryLocalFonts === 'function') {
+      defineNative(W, 'queryLocalFonts', { writable: true, value: function queryLocalFonts() { return Promise.resolve([]); } });
+    }
+    if (W.Keyboard && W.Keyboard.prototype.getLayoutMap) {
+      defineNative(W.Keyboard.prototype, 'getLayoutMap', {
+        writable: true,
+        value: function getLayoutMap() {
+          return Promise.reject(new W.DOMException('Not allowed', 'NotAllowedError'));
+        },
+      });
+    }
+
+    // Text-to-speech voices: only the online voices every Chrome has, not the ones installed here.
+    if (W.SpeechSynthesis && W.SpeechSynthesis.prototype.getVoices) {
+      const real = W.SpeechSynthesis.prototype.getVoices;
+      defineNative(W.SpeechSynthesis.prototype, 'getVoices', {
+        writable: true,
+        value: function getVoices() {
+          return real.call(this).filter((v) => !v.localService);
+        },
+      });
+    }
+
+    // JS heap size limit hints at installed memory.
+    if (W.performance && 'memory' in W.performance) {
+      const memory = Object.freeze({ jsHeapSizeLimit: 4294705152, totalJSHeapSize: 35000000, usedJSHeapSize: 25000000 });
+      const P = Object.getPrototypeOf(W.performance);
+      if (P && Object.getOwnPropertyDescriptor(P, 'memory')) defineNative(P, 'memory', { enumerable: true, get: () => memory });
+    }
+
+    // WebGPU adapter info names the real GPU: match the WebGL answer instead.
+    if (W.GPUAdapterInfo) {
+      const P = W.GPUAdapterInfo.prototype;
+      const fake = { vendor: 'intel', architecture: 'gen-9', device: '', description: '' };
+      for (const name of Object.keys(fake)) {
+        if (Object.getOwnPropertyDescriptor(P, name)) defineNative(P, name, { enumerable: true, get: () => fake[name] });
+      }
+    }
+
+    // Installed fonts: FontFace with local() only finds fonts every Windows and Mac PC has.
+    if (W.FontFace) {
+      const COMMON = new Set(['arial', 'arial black', 'calibri', 'cambria', 'comic sans ms', 'consolas', 'courier new', 'georgia', 'helvetica', 'impact', 'segoe ui', 'tahoma', 'times new roman', 'trebuchet ms', 'verdana']);
+      const filter = (src) =>
+        typeof src === 'string'
+          ? src.replace(/local\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (m, q, name) => (COMMON.has(name.trim().toLowerCase()) ? m : 'local("c02-hidden-font")'))
+          : src;
+      const Native = W.FontFace;
+      const Wrapped = new Proxy(Native, {
+        construct(t, args, nt) {
+          if (args.length > 1) args[1] = filter(args[1]);
+          return Reflect.construct(t, args, nt === Wrapped ? t : nt);
+        },
+      });
+      defineNative(W, 'FontFace', { writable: true, value: Wrapped });
+    }
+
+    // WebGL: report a common GPU instead of yours.
+    const GL_VENDOR = 'Google Inc. (Intel)';
+    const GL_RENDERER = 'ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11)';
+    for (const name of ['WebGLRenderingContext', 'WebGL2RenderingContext']) {
+      const P = W[name] && W[name].prototype;
+      if (!P) continue;
+      const realRead = P.readPixels;
+      defineNative(P, 'readPixels', {
+        writable: true,
+        value: function (...args) {
+          const r = realRead.apply(this, args);
+          const out = args[6];
+          if (out && out.BYTES_PER_ELEMENT === 1 && out.length <= MAX_NOISY * 4 && args[2] * args[3] <= MAX_NOISY) noise(out);
+          return r;
+        },
+      });
+      const real = P.getParameter;
+      defineNative(P, 'getParameter', {
+        writable: true,
+        value: function (p) {
+          if (p === 0x9245) return GL_VENDOR; // UNMASKED_VENDOR_WEBGL
+          if (p === 0x9246) return GL_RENDERER; // UNMASKED_RENDERER_WEBGL
+          return real.call(this, p);
+        },
+      });
+    }
+
+    // Audio: a tiny, inaudible offset (around -140 dB) on every 100th sample, once per buffer.
+    if (W.AudioBuffer) {
+      const P = W.AudioBuffer.prototype;
+      const real = P.getChannelData;
+      const done = new WeakMap();
+      const noisyChannel = (buffer, channel) => {
+        const data = real.call(buffer, channel);
+        let seen = done.get(buffer);
+        if (!seen) done.set(buffer, (seen = new Set()));
+        if (!seen.has(channel)) {
+          seen.add(channel);
+          for (let i = hash(channel) % 100; i < data.length; i += 100) data[i] += ((hash(i) & 1) * 2 - 1) * 1e-7;
+        }
+        return data;
+      };
+      defineNative(P, 'getChannelData', { writable: true, value: function (channel) { return noisyChannel(this, channel); } });
+      if (P.copyFromChannel) {
+        const copyFrom = P.copyFromChannel;
+        defineNative(P, 'copyFromChannel', {
+          writable: true,
+          value: function (dest, channel, start) {
+            noisyChannel(this, channel);
+            return copyFrom.call(this, dest, channel, start);
+          },
+        });
+      }
+    }
+    if (W.AnalyserNode) {
+      const P = W.AnalyserNode.prototype;
+      const real = P.getFloatFrequencyData;
+      defineNative(P, 'getFloatFrequencyData', {
+        writable: true,
+        value: function (array) {
+          real.call(this, array);
+          for (let i = 0; i < array.length; i++) if (isFinite(array[i])) array[i] += ((hash(i) & 3) - 1.5) * 1e-4;
+        },
+      });
+    }
+  }
+
   function install(W, opts) {
     if (Object.prototype.hasOwnProperty.call(W, '__c02')) return;
     const realLocation = W.location;
@@ -52,6 +381,15 @@
       return 'about:blank';
     };
     const targetURL = () => new URL(targetHref());
+    if (PRIV.fp) {
+      let host = '';
+      try {
+        host = targetURL().hostname;
+      } catch {}
+      try {
+        protectFingerprint(W, host);
+      } catch {}
+    }
     const targetOrigin = () => {
       try {
         return targetURL().origin;
@@ -318,7 +656,7 @@
               const x = new W.XMLHttpRequest();
               x.open('GET', s, false);
               x.send();
-              const prelude = `self.__c02cfg=${JSON.stringify({ base: targetHref() })};importScripts(${JSON.stringify(ORIGIN + '/c02/rewrite.js')},${JSON.stringify(ORIGIN + '/c02/client.js')});\n`;
+              const prelude = `self.__c02cfg=${JSON.stringify({ base: targetHref(), privacy: PRIV })};importScripts(${JSON.stringify(ORIGIN + '/c02/rewrite.js')},${JSON.stringify(ORIGIN + '/c02/client.js')});\n`;
               next = W.URL.createObjectURL(new W.Blob([prelude + C.rewriteJS(x.responseText)], { type: 'text/javascript' }));
             } catch {}
           } else if (!/^(?:blob|data):/i.test(s)) {
@@ -438,7 +776,9 @@
     wrapAccessor(D, 'domain', () => targetURL().hostname, () => {});
     wrapAccessor(W.Node.prototype, 'baseURI', function (get) { return toTarget(get.call(this)); });
 
-    // document.cookie comes from the server-side jar (sync, like the real thing).
+    // document.cookie comes from the server-side jar (sync, like the real thing). With cookies
+    // off the server only keeps a few settings cookies, so this stays nearly empty.
+    if (!PRIV.cookies && W.Navigator) define(W.Navigator.prototype, 'cookieEnabled', { enumerable: true, get: () => false });
     const syncCookie = (method, body) => {
       try {
         const x = new W.XMLHttpRequest();
@@ -466,6 +806,45 @@
         cookieAt = Date.now();
       }
     );
+
+    // The async Cookie Store API goes through the same virtual document.cookie. Left alone, it
+    // would read and write the proxy's own cookies, which every proxied site shares.
+    if (W.CookieStore) {
+      const P = W.CookieStore.prototype;
+      const list = () =>
+        String(W.document.cookie || '')
+          .split(/;\s*/)
+          .filter(Boolean)
+          .map((pair) => {
+            const i = pair.indexOf('=');
+            return { name: i < 0 ? '' : pair.slice(0, i), value: i < 0 ? pair : pair.slice(i + 1) };
+          });
+      const nameOf = (arg) => (typeof arg === 'string' ? arg : arg && arg.name);
+      const attrs = (o) =>
+        `; path=${o.path || '/'}` +
+        (o.domain ? `; domain=${o.domain}` : '') +
+        (o.sameSite ? `; samesite=${o.sameSite}` : '');
+      const method = (name, fn) => define(P, name, { writable: true, value: fn });
+      method('get', function (arg) {
+        const n = nameOf(arg);
+        return Promise.resolve(list().find((c) => n === undefined || c.name === n) || null);
+      });
+      method('getAll', function (arg) {
+        const n = nameOf(arg);
+        return Promise.resolve(list().filter((c) => n === undefined || c.name === n));
+      });
+      method('set', function (a, b) {
+        const o = typeof a === 'string' ? { name: a, value: b } : a || {};
+        const expires = o.expires == null ? '' : `; expires=${new Date(o.expires).toUTCString()}`;
+        W.document.cookie = `${o.name}=${o.value ?? ''}${attrs(o)}${expires}`;
+        return Promise.resolve();
+      });
+      method('delete', function (a) {
+        const o = typeof a === 'string' ? { name: a } : a || {};
+        W.document.cookie = `${o.name}=${attrs(o)}; expires=Thu, 01 Jan 1970 00:00:00 GMT`;
+        return Promise.resolve();
+      });
+    }
 
     const frameDesc = getDesc(W, 'frameElement');
     define(W, 'frameElement', {
@@ -568,7 +947,7 @@
 
     // ---------------------------------------------------------------- HTML insertion
     const injectFor = (base) =>
-      `<script data-c02>self.__c02cfg=${JSON.stringify({ base }).replace(/</g, '\\u003c')}</script><script data-c02 src="/c02/rewrite.js"></script><script data-c02 src="/c02/client.js"></script>`;
+      `<script data-c02>self.__c02cfg=${JSON.stringify({ base, privacy: PRIV }).replace(/</g, '\\u003c')}</script><script data-c02 src="/c02/rewrite.js"></script><script data-c02 src="/c02/client.js"></script>`;
     const fragment = (html) => (typeof html === 'string' && html.indexOf('<') !== -1 ? C.rewriteHTML(html, baseURL(), { srcdocInject: injectFor }) : html);
     const srcdoc = (html) => C.rewriteHTML(String(html), baseURL(), { inject: injectFor(baseURL()), srcdocInject: injectFor });
     wrapAccessor(E, 'innerHTML', null, function (v, set) { return set.call(this, this.tagName === 'SCRIPT' ? C.rewriteJS(String(v)) : fragment(v)); });
@@ -632,6 +1011,75 @@
         if (d) ensureChild(d.defaultView);
         return d;
       });
+    }
+
+    // window[0] and frames[] reach a child window without contentWindow, so frames get the
+    // runtime the moment they join the document. Otherwise a fingerprinting script could
+    // read the real values through a fresh iframe.
+    const FRAMES = 'iframe,frame';
+    const framesIn = (node) => {
+      if (!node || (node.nodeType !== 1 && node.nodeType !== 11)) return [];
+      const list = node.nodeType === 1 && node.matches(FRAMES) ? [node] : [];
+      if (node.firstElementChild) for (const f of node.querySelectorAll(FRAMES)) list.push(f);
+      return list;
+    };
+    const arm = (frames) => {
+      for (const f of frames) if (f.isConnected) ensureChild(f.contentWindow);
+    };
+    const armAfter = (proto, name, pick) => {
+      const native = proto && proto[name];
+      if (typeof native !== 'function') return;
+      proto[name] = function (...args) {
+        const frames = pick(this, args).flatMap(framesIn);
+        const r = native.apply(this, args);
+        arm(frames);
+        return r;
+      };
+    };
+    const nodeArgs = (self, args) => args.filter((a) => a && typeof a === 'object');
+    for (const name of ['appendChild', 'insertBefore', 'replaceChild']) armAfter(N, name, (self, args) => [args[0]]);
+    for (const name of ['append', 'prepend', 'after', 'before', 'replaceWith']) {
+      armAfter(W.Element.prototype, name, nodeArgs);
+      if (W.DocumentFragment) armAfter(W.DocumentFragment.prototype, name, nodeArgs);
+      if (W.Document) armAfter(W.Document.prototype, name, nodeArgs);
+    }
+    armAfter(W.Element.prototype, 'insertAdjacentElement', (self, args) => [args[1]]);
+    // HTML strings: look for frames after the markup is parsed.
+    const armHtml = (target) => arm(framesIn(target));
+    for (const name of ['insertAdjacentHTML', 'setHTMLUnsafe']) {
+      const native = W.Element.prototype[name];
+      if (typeof native !== 'function') continue;
+      W.Element.prototype[name] = function (...args) {
+        const r = native.apply(this, args);
+        armHtml(name === 'insertAdjacentHTML' && /^(before|after)/i.test(String(args[0])) ? this.parentNode : this);
+        return r;
+      };
+    }
+    wrapAccessor(E, 'innerHTML', null, function (v, set) {
+      const r = set.call(this, v);
+      armHtml(this);
+      return r;
+    });
+    wrapAccessor(E, 'outerHTML', null, function (v, set) {
+      const parent = this.parentNode;
+      const r = set.call(this, v);
+      armHtml(parent);
+      return r;
+    });
+    if (W.ShadowRoot) {
+      wrapAccessor(W.ShadowRoot.prototype, 'innerHTML', null, function (v, set) {
+        const r = set.call(this, v);
+        armHtml(this);
+        return r;
+      });
+    }
+    for (const name of ['write', 'writeln']) {
+      const native = D[name];
+      D[name] = function (...parts) {
+        const r = native.apply(this, parts);
+        armHtml(this.documentElement);
+        return r;
+      };
     }
 
     // ---------------------------------------------------------------- navigation

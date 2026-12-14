@@ -16,6 +16,8 @@ can build on it.
 - **Service worker** that catches the few requests that slip past rewriting.
 - **Server-side cookie jar** per site, with SameSite rules. HttpOnly cookies never reach
   page scripts.
+- **Private by default.** No cookies, no caching and fingerprint protection, each with its
+  own switch. See [Privacy](#privacy).
 - **WebSocket bridge.**
 - **Optional ad blocking** with uBlock Origin's filter lists (network blocking, element
   hiding and scriptlets).
@@ -71,6 +73,8 @@ Your own pages can load the rewriter and register the service worker:
 | `/~w/...`, `/~mw/...` | the same URL loaded as a classic or module worker |
 | `/c02/rewrite.js`, `/c02/client.js`, `/c02/sw.js` | rewriter, page runtime, service worker |
 | `/c02/cookie` | `document.cookie` for proxied pages |
+| `/c02/privacy` | privacy switches (`GET` reads, `POST` changes) |
+| `/c02/cfg.js` | settings for proxied workers |
 | `/c02/ws` | WebSocket bridge |
 | `/c02/shield` | ad blocker state (only with a Shield) |
 
@@ -88,6 +92,7 @@ These prefixes are fixed. Keep `/~` and `/c02/` free in your app.
 | `shield` | none | An ad blocker from `c02-engine/shield`. |
 | `jar` | new | A `CookieJar` to share between engines. |
 | `debug` | `false` | Log failed and blocked requests (also `C02_DEBUG=1`). |
+| `privacy` | all private | `{ fingerprint, cookies, cache }`, see [Privacy](#privacy). |
 
 Returns:
 
@@ -95,7 +100,46 @@ Returns:
   belongs to your app.
 - `attach(server)`: adds the WebSocket bridge. Other upgrade paths are left to you.
 - `encode(url)`: real URL to proxy path. `decode(url)` goes the other way.
+- `privacy`: the current switches. `setPrivacy(changes)` changes them.
 - `jar`, `shield`, `build`.
+
+### Privacy
+
+Three switches. All start private:
+
+| Switch | Default | When private |
+| --- | --- | --- |
+| `fingerprint` | `true` | Proxied pages see common, generic values instead of yours. |
+| `cookies` | `false` | Sites can't set or read cookies. You stay signed out everywhere. |
+| `cache` | `false` | Responses carry `Cache-Control: no-store`, with no ETag or Last-Modified. |
+
+Change them in code with `engine.setPrivacy({ cookies: true })`, or from your page:
+
+```js
+await fetch('/c02/privacy', { method: 'POST', body: JSON.stringify({ cookies: true }) });
+```
+
+Pages carry the settings they loaded with, so reload open pages after a change. Turning
+cookies off forgets every cookie.
+
+**Fingerprint protection** covers the page, its frames and its workers:
+
+- Request headers: client hints are removed and `Accept-Language` is `en-US`.
+- Navigator and screen: 4 cores, 8 GB, English, a 1920x1080 or larger screen, no battery,
+  generic network info and client hints.
+- Graphics: canvas, WebGL and audio readouts get faint noise. WebGL and WebGPU report an
+  Intel UHD 620. The noise stays the same on one site while the server runs and differs
+  between sites, so a site can't link you to another site by it.
+- Fonts: `queryLocalFonts()` finds none, `FontFace` only loads common fonts, and text
+  measurements are shifted very slightly per site.
+- Speech voices, keyboard layout, media device IDs and memory size are hidden.
+- Patched functions still look native to scripts, so the protection itself is hard to detect.
+
+Your time zone and IP address are not hidden.
+
+**With cookies off**, a few cookies that only hold display settings are still kept, such as
+the theme part of YouTube's `PREF`. Without it YouTube reloads forever. They never hold
+an ID.
 
 ### Rewriter
 
@@ -134,7 +178,8 @@ changes the settings (`{"enabled": false}` or `{"siteEnabled": false}`).
   or local services.
 - Requests started by other websites are refused (`Sec-Fetch-Site`). So are WebSocket
   upgrades from other origins.
-- Cookies live in memory only and are cleared when the process stops.
+- Cookies are off by default. When on, they live in memory only and are cleared when the
+  process stops.
 
 ## Known limits
 

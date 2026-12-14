@@ -12,12 +12,16 @@ test('engine proxies, rewrites and guards requests', async (t) => {
   // The "site" being proxied.
   const site = http.createServer((req, res) => {
     if (req.url === '/') {
-      res.writeHead(200, { 'content-type': 'text/html', 'set-cookie': 'sid=abc; Path=/; HttpOnly', 'x-frame-options': 'DENY' });
+      res.writeHead(200, { 'content-type': 'text/html', 'set-cookie': 'sid=abc; Path=/; HttpOnly', 'x-frame-options': 'DENY', etag: '"v1"', 'cache-control': 'max-age=600' });
       return res.end('<html><head><title>t</title></head><body><a href="/next">n</a><script>window.x = location.pathname</script></body></html>');
     }
     if (req.url === '/style.css') {
       res.writeHead(200, { 'content-type': 'text/css' });
       return res.end('body{background:url(/bg.png)}');
+    }
+    if (req.url === '/echo-headers') {
+      res.writeHead(200, { 'content-type': 'application/json', 'set-cookie': 'tracker=1; Path=/' });
+      return res.end(JSON.stringify(req.headers));
     }
     if (req.url === '/echo-cookie') {
       res.writeHead(200, { 'content-type': 'text/plain' });
@@ -66,11 +70,61 @@ test('engine proxies, rewrites and guards requests', async (t) => {
     assert.ok((await res.text()).includes(`url("/~/http/127.0.0.1:${sitePort}/bg.png")`));
   });
 
-  await t.test('cookies are kept server-side and sent back upstream', async () => {
+  await t.test('private by default: no cookies, no cache, no fingerprinting headers', async () => {
+    assert.deepEqual(engine.privacy, { fingerprint: true, cache: false, cookies: false });
+    const res = await get(engine.encode(siteUrl + '/echo-headers'), {
+      'accept-language': 'de-DE,de;q=0.9',
+      'sec-ch-ua-full-version-list': '"Chromium";v="140.0.7339.80"',
+      'sec-ch-ua-platform-version': '"19.0.0"',
+      'device-memory': '16',
+      'if-none-match': 'W/"x"',
+    });
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    assert.equal(res.headers.get('etag'), null);
+    const sent = await res.json();
+    assert.equal(sent['accept-language'], 'en-US,en;q=0.9');
+    assert.equal(sent['sec-ch-ua-full-version-list'], undefined);
+    assert.equal(sent['sec-ch-ua-platform-version'], undefined);
+    assert.equal(sent['device-memory'], undefined);
+    assert.equal(sent['if-none-match'], undefined);
+    const again = await (await get(engine.encode(siteUrl + '/echo-cookie'))).text();
+    assert.equal(again, '', 'Set-Cookie from the site was not kept');
+    const html = await (await get(page, { 'sec-fetch-dest': 'document' })).text();
+    assert.match(html, /"privacy":\{"fp":true,"cookies":false,"seed":\d+\}/);
+  });
+
+  await t.test('with cookies off, only settings cookies are kept', async () => {
+    const yt = '/c02/cookie?url=' + encodeURIComponent('https://www.youtube.com/watch');
+    const post = (body) => fetch(base + yt, { method: 'POST', body }).then((r) => r.text());
+    assert.equal(await post('PREF=f6=400&tz=America.Chicago&f7=100; path=/; domain=.youtube.com'), 'PREF=f6=400&f7=100');
+    assert.equal(await post('VISITOR_INFO1_LIVE=abc; path=/; domain=.youtube.com'), 'PREF=f6=400&f7=100');
+    const other = '/c02/cookie?url=' + encodeURIComponent(siteUrl + '/');
+    assert.equal(await fetch(base + other, { method: 'POST', body: 'PREF=f6=400' }).then((r) => r.text()), '');
+  });
+
+  await t.test('privacy settings change over /c02/privacy', async () => {
+    const res = await fetch(base + '/c02/privacy', { method: 'POST', body: JSON.stringify({ cookies: true, cache: true, bogus: 1 }) });
+    assert.deepEqual(await res.json(), { fingerprint: true, cache: true, cookies: true });
+    const cross = await get('/c02/privacy', { 'sec-fetch-site': 'cross-site' });
+    assert.equal(cross.status, 403);
+    await cross.text();
+    const cached = await get(page, { 'sec-fetch-dest': 'document' });
+    assert.match(cached.headers.get('etag'), /^W\/"c02/);
+    assert.equal(cached.headers.get('cache-control'), 'max-age=600');
+    await cached.text();
+    const cfg = await (await get('/c02/cfg.js?fp=1&cookies=0&seed=7')).text();
+    assert.ok(cfg.includes('{"fp":true,"cookies":false,"seed":7}'));
+  });
+
+  await t.test('cookies are kept server-side and sent back upstream (when allowed)', async () => {
+    await get(page, { 'sec-fetch-dest': 'document' });
     const res = await get(engine.encode(siteUrl + '/echo-cookie'));
     assert.equal(await res.text(), 'sid=abc');
     const visible = await get('/c02/cookie?url=' + encodeURIComponent(siteUrl + '/'));
     assert.equal(await visible.text(), '', 'HttpOnly cookies stay hidden from page scripts');
+    engine.setPrivacy({ cookies: false });
+    const cleared = await get(engine.encode(siteUrl + '/echo-cookie'));
+    assert.equal(await cleared.text(), '', 'turning cookies off forgets them');
   });
 
   await t.test('runtime files are served', async () => {
