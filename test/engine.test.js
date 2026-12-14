@@ -23,6 +23,11 @@ test('engine proxies, rewrites and guards requests', async (t) => {
       res.writeHead(200, { 'content-type': 'application/json', 'set-cookie': 'tracker=1; Path=/' });
       return res.end(JSON.stringify(req.headers));
     }
+    if (req.url === '/meta-away' || req.url === '/meta-home') {
+      const to = req.url === '/meta-away' ? 'https://ads.example/x' : '/next';
+      res.writeHead(200, { 'content-type': 'text/html', refresh: '5; url=https://other.example/' });
+      return res.end(`<html><head><meta http-equiv="refresh" content="0; url=${to}"></head><body></body></html>`);
+    }
     if (req.url === '/setup.exe') {
       res.writeHead(200, { 'content-type': 'application/octet-stream' });
       return res.end('MZ');
@@ -129,7 +134,7 @@ test('engine proxies, rewrites and guards requests', async (t) => {
     }
     assert.equal(engine.security.httpsOnly, true);
     const ok = await post(base + '/');
-    assert.deepEqual(await ok.json(), { httpsOnly: false, permissions: true, cleanLinks: true, downloads: true, permissionSites: [] });
+    assert.deepEqual(await ok.json(), { httpsOnly: false, permissions: true, cleanLinks: true, downloads: true, redirects: true, permissionSites: [] });
     engine.setSecurity({ httpsOnly: true });
   });
 
@@ -138,12 +143,12 @@ test('engine proxies, rewrites and guards requests', async (t) => {
     assert.equal(res.headers.get('referrer-policy'), 'same-origin');
     assert.match(res.headers.get('permissions-policy'), /camera=()/);
     assert.match(res.headers.get('permissions-policy'), /geolocation=()/);
-    assert.match(await res.text(), /"security":{"perms":true}/);
+    assert.match(await res.text(), /"security":{"perms":true,"redirects":true}/);
     engine.setSecurity({ permissionSites: ['127.0.0.1', 'bad host!'] });
     assert.deepEqual(engine.security.permissionSites, ['127.0.0.1']);
     const allowed = await get(page, { 'sec-fetch-dest': 'document' });
     assert.equal(allowed.headers.get('permissions-policy'), null, 'an allowed site gets camera and mic');
-    assert.match(await allowed.text(), /"security":{"perms":false}/);
+    assert.match(await allowed.text(), /"security":{"perms":false,"redirects":true}/);
     engine.setSecurity({ permissionSites: [] });
   });
 
@@ -154,6 +159,16 @@ test('engine proxies, rewrites and guards requests', async (t) => {
     const clean = await get(engine.encode(siteUrl + '/next?utm_source=x&a=1&fbclid=y'), { 'sec-fetch-dest': 'document' });
     assert.equal(clean.status, 307, 'local addresses are not upgraded, but are cleaned');
     assert.equal(clean.headers.get('location'), `/~/http/127.0.0.1:${sitePort}/next?a=1`);
+  });
+
+  await t.test('meta refresh and Refresh headers to other sites are held for the runtime', async () => {
+    const away = await get(engine.encode(siteUrl + '/meta-away'), { 'sec-fetch-dest': 'iframe' });
+    assert.equal(away.headers.get('refresh'), null);
+    const html = await away.text();
+    assert.match(html, /<meta http-equiv="c02-refresh" content="0; url=\/~\/https\/ads\.example\/x">/);
+    assert.match(html, /<meta http-equiv="c02-refresh" content="5; url=\/~\/https\/other\.example\/">/);
+    const home = await (await get(engine.encode(siteUrl + '/meta-home'), { 'sec-fetch-dest': 'iframe' })).text();
+    assert.match(home, /<meta http-equiv="refresh" content="0; url=\/~\/http\/127\.0\.0\.1:\d+\/next">/, 'same-site refresh is left alone');
   });
 
   await t.test('files that can run programs need a second click', async () => {
@@ -239,4 +254,50 @@ test('engine proxies, rewrites and guards requests', async (t) => {
     await res.text();
     createEngine({ allowPrivate: true });
   });
+});
+
+test('risky downloads are found by file name, Content-Disposition and type', () => {
+  const { riskyDownload } = require('../lib/proxy');
+  const check = (url, headers) => riskyDownload(new URL(url), headers);
+  const bin = { 'content-type': 'application/octet-stream' };
+  const cases = [
+    ['https://a.test/setup.exe', bin, 'exe', 'Windows'],
+    ['https://a.test/Setup.MSIX?x=1#y', bin, 'msix', 'Windows'],
+    ['https://a.test/run.ps1', bin, 'ps1', 'Windows'],
+    ['https://a.test/App.dmg', bin, 'dmg', 'macOS'],
+    ['https://a.test/start.command', bin, 'command', 'macOS'],
+    ['https://a.test/Tool-x86_64.AppImage', bin, 'appimage', 'Linux'],
+    ['https://a.test/install.sh', bin, 'sh', 'Linux'],
+    ['https://a.test/firmware.bin', bin, 'bin', 'Linux'],
+    ['https://a.test/ext.crx', bin, 'crx', 'ChromeOS, Android or any system'],
+    ['https://a.test/app.apk', bin, 'apk', 'ChromeOS, Android or any system'],
+    ['https://a.test/ubuntu.iso', bin, 'iso', 'any system'],
+  ];
+  for (const [url, headers, ext, os] of cases) {
+    const file = riskyDownload(new URL(url), headers);
+    assert.equal(file && file.ext, ext, url);
+    assert.equal(file.os, os, url);
+  }
+  // Content-Disposition names the file when the URL doesn't.
+  const byHeader = check('https://a.test/download?id=123', { 'content-disposition': 'attachment; filename="Setup.AppImage"' });
+  assert.equal(byHeader.name, 'Setup.AppImage');
+  const utf8 = check('https://a.test/get', { 'content-disposition': `attachment; filename="x.txt"; filename*=UTF-8''%E2%9C%93%20setup.exe` });
+  assert.equal(utf8.name, '✓ setup.exe', 'filename* wins');
+  assert.equal(check('https://a.test/setup.exe', { ...bin, 'content-disposition': 'attachment; filename="notes.txt"' }), null, 'the saved name decides');
+  // No extension at all: the MIME type decides.
+  assert.equal(check('https://a.test/download/42', { 'content-type': 'application/vnd.android.package-archive' }).ext, 'apk');
+  assert.equal(check('https://a.test/download/42', bin), null, 'octet-stream with no name: nothing to go on');
+  // Tricks.
+  const decoy = check('https://a.test/invoice.pdf.exe', bin);
+  assert.equal(decoy.ext, 'exe');
+  assert.equal(decoy.decoy, true);
+  assert.equal(check('https://a.test/f', { 'content-disposition': 'attachment; filename="setup.exe. "' }).ext, 'exe', 'trailing dots and spaces');
+  assert.equal(check('https://a.test/f', { 'content-disposition': 'attachment; filename="invoice‮fdp.exe"' }).name, 'invoicefdp.exe', 'direction marks removed');
+  assert.equal(check('https://a.test/f', { 'content-disposition': 'attachment; filename="../../evil.bat"' }).name, 'evil.bat');
+  // Shown, not saved.
+  assert.equal(check('https://a.test/install.sh', { 'content-type': 'text/plain' }), null);
+  assert.equal(check('https://a.test/app.js', { 'content-type': 'text/javascript' }), null);
+  assert.equal(check('https://a.test/install.sh', { 'content-type': 'text/plain', 'content-disposition': 'attachment' }).ext, 'sh');
+  assert.equal(check('https://a.test/report.pdf', { 'content-type': 'application/pdf' }), null);
+  assert.equal(check('https://a.test/google.com', { 'content-type': 'text/html' }), null);
 });

@@ -58,7 +58,7 @@ const pick = (keys) => (input) => {
   return out;
 };
 const PRIVACY_KEYS = ['fingerprint', 'cache', 'cookies'];
-const SECURITY_KEYS = ['httpsOnly', 'permissions', 'cleanLinks', 'downloads'];
+const SECURITY_KEYS = ['httpsOnly', 'permissions', 'cleanLinks', 'downloads', 'redirects'];
 const pickPrivacy = pick(PRIVACY_KEYS);
 const pickSwitches = pick(SECURITY_KEYS);
 // Security switches, plus permissionSites: hostnames you let use camera, mic and location.
@@ -139,6 +139,8 @@ const deny = (res, status, text) => {
  *   notifications and similar permissions for proxied sites.
  * @param {boolean} [options.security.cleanLinks=true] Remove tracking parameters (utm_*, fbclid...).
  * @param {boolean} [options.security.downloads=true] Warn before downloading files that can run programs.
+ * @param {boolean} [options.security.redirects=true] Ask before a page sends you to another site
+ *   on its own (script redirects, auto-submitted forms, meta refresh), without a click.
  * @param {string[]} [options.security.permissionSites=[]] Hostnames that may use camera, microphone,
  *   location and notifications even while `permissions` blocks them everywhere else.
  */
@@ -179,6 +181,7 @@ function createEngine(options = {}) {
     permissions: true,
     cleanLinks: true,
     downloads: true,
+    redirects: true,
     permissionSites: new Set(),
     ...pickSecurity(options.security),
     ...newSecurityState(),

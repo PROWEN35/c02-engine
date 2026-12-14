@@ -1,6 +1,6 @@
 {
   "name": "c02-engine",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "A web proxy engine for Node: rewrites HTML, CSS and JavaScript so whole sites run through your server, with cookies, storage, workers and WebSockets handled.",
   "main": "index.js",
   "exports": {

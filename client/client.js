@@ -16,7 +16,16 @@
   const cfg = self.__c02cfg || {};
   // Privacy modes from the server. Without them, assume the most private ones.
   const PRIV = Object.assign({ fp: true, cookies: false, seed: 0 }, cfg.privacy || {});
-  const SEC = Object.assign({ perms: true }, cfg.security || {});
+  const SEC = Object.assign({ perms: true, redirects: true }, cfg.security || {});
+
+  // Approximate registrable domain ("eTLD+1"), the same rule as the server's cookie jar.
+  const TWO_PART_SUFFIX = new Set(['co', 'com', 'net', 'org', 'gov', 'edu', 'ac', 'or', 'ne', 'go']);
+  const siteOfHost = (hostname) => {
+    const parts = hostname.toLowerCase().split('.');
+    if (parts.length <= 2 || /^[\d.]+$/.test(hostname) || hostname.includes(':')) return hostname.toLowerCase();
+    const take = parts[parts.length - 1].length === 2 && TWO_PART_SUFFIX.has(parts[parts.length - 2]) ? 3 : 2;
+    return parts.slice(-take).join('.');
+  };
   const IS_WINDOW = typeof Window !== 'undefined' && self instanceof Window;
 
   const define = (obj, name, desc) => {
@@ -433,12 +442,70 @@
     // ---------------------------------------------------------------- fake location
     const LocationProto = (W.Location || W.WorkerLocation || Object).prototype;
     const fake = Object.create(LocationProto);
+    // ---------------------------------------------------------------- redirects
+    // A page that sends you to another site on its own, without a click (a timer, an ad
+    // script, an auto-submitted form, a meta refresh), asks first. Inside the C02 shell the
+    // shell shows the question; a full-window page uses confirm().
+    // Pending navigations by a random one-time id: only the shell, which got the id, can
+    // release one. (event.source can't tell: the page's postMessage wrapper changes it.)
+    const pendingNav = new Map();
+    const newNavId = () => Array.from(W.crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(36)).join('');
+    const nativeConfirm = IS_WINDOW ? W.confirm : null;
+    const userActive = () => {
+      try {
+        return Boolean(W.navigator.userActivation && W.navigator.userActivation.isActive);
+      } catch {
+        return false;
+      }
+    };
+    const leavesSite = (href) => {
+      try {
+        const u = new URL(href, baseURL());
+        return /^https?:$/.test(u.protocol) && siteOfHost(u.hostname) !== siteOfHost(targetURL().hostname);
+      } catch {
+        return false;
+      }
+    };
+    // True if the navigation waits for you; go() runs it once you agree.
+    const askBeforeLeaving = (href, go) => {
+      if (!SEC.redirects || !IS_WINDOW || vparent(W) !== W || userActive() || !leavesSite(href)) return false;
+      const to = new URL(href, baseURL());
+      if (W.top !== W) {
+        const id = newNavId();
+        pendingNav.set(id, go);
+        try {
+          W.top.postMessage({ c02: 'redirect', id, url: to.href }, ORIGIN);
+        } catch {
+          return false;
+        }
+      } else if (nativeConfirm && nativeConfirm.call(W, `${targetURL().hostname} wants to send you to ${to.hostname}. Go there?`)) {
+        go();
+      }
+      return true;
+    };
+    if (IS_WINDOW) {
+      // The shell's answer.
+      W.addEventListener(
+        'message',
+        (e) => {
+          const d = e.data;
+          if (!d || d.c02 !== 'redirect-go' || W.top === W || typeof d.id !== 'string') return;
+          e.stopImmediatePropagation();
+          const go = pendingNav.get(d.id);
+          pendingNav.delete(d.id);
+          if (go) go();
+        },
+        true
+      );
+    }
+
     const navigate = (url, replace) => {
       const s = String(url);
       if (/^javascript:/i.test(s)) return void W.eval(C.rewriteJS(decodeURIComponent(s.slice(11))));
       const next = proxyNav(s);
-      if (replace) realLocation.replace(next);
-      else realLocation.assign(next);
+      const go = () => (replace ? realLocation.replace(next) : realLocation.assign(next));
+      if (askBeforeLeaving(new URL(s, baseURL()).href, go)) return;
+      go();
     };
     const part = (key, settable) => ({
       enumerable: true,
@@ -788,6 +855,7 @@
         define(W.Notification, 'requestPermission', {
           writable: true,
           value: function requestPermission(callback) {
+            askShell('notifications');
             if (typeof callback === 'function') callback('denied');
             return Promise.resolve('denied');
           },
@@ -833,6 +901,10 @@
       if (W.Geolocation) {
         asking(W.Geolocation.prototype, 'getCurrentPosition', 'location');
         asking(W.Geolocation.prototype, 'watchPosition', 'location');
+      }
+      if (W.Clipboard) {
+        asking(W.Clipboard.prototype, 'read', 'clipboard');
+        asking(W.Clipboard.prototype, 'readText', 'clipboard');
       }
 
       if (W.PushManager && W.PushManager.prototype.subscribe) {
@@ -1225,11 +1297,40 @@
     };
     W.document.addEventListener('submit', (e) => e.target && fixForm(e.target), true);
     if (W.HTMLFormElement) {
+      // Forms a script submits to another site, in this window, ask like redirects do.
+      const formLeaves = (form, go) => {
+        const t = (getAttr.call(form, 'target') || '').toLowerCase();
+        if (t && t !== '_self' && t !== '_top' && t !== '_parent') return false;
+        return askBeforeLeaving(toTarget(form.action) || targetHref(), go);
+      };
       const submit = W.HTMLFormElement.prototype.submit;
       W.HTMLFormElement.prototype.submit = function () {
         fixForm(this);
+        if (formLeaves(this, () => submit.call(this))) return;
         return submit.call(this);
       };
+      const requestSubmit = W.HTMLFormElement.prototype.requestSubmit;
+      if (requestSubmit) {
+        W.HTMLFormElement.prototype.requestSubmit = function (submitter) {
+          fixForm(this);
+          if (formLeaves(this, () => requestSubmit.call(this, submitter))) return;
+          return requestSubmit.call(this, submitter);
+        };
+      }
+    }
+
+    // Meta refresh to another site, held back by the server (http-equiv="c02-refresh").
+    if (IS_WINDOW && W.document) {
+      W.document.addEventListener(
+        'DOMContentLoaded',
+        () => {
+          const meta = W.document.querySelector('meta[http-equiv="c02-refresh"]');
+          const m = meta && /^\s*(\d+(?:\.\d+)?)?\s*[;,]?\s*(?:url\s*=\s*)?['"]?([^'"]*)/i.exec(meta.getAttribute('content') || '');
+          if (!m || !m[2]) return;
+          W.setTimeout(() => navigate(toTarget(new URL(m[2], ORIGIN).href), true), (Number(m[1]) || 0) * 1000);
+        },
+        { once: true }
+      );
     }
 
     // ---------------------------------------------------------------- messaging

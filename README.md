@@ -157,13 +157,14 @@ All on by default:
 | `httpsOnly` | Opens `http://` sites over `https://`. If a site has no secure version, a page explains the risk and offers "Continue over HTTP" for that site. Local names, IP addresses and addresses with a port are left alone. |
 | `permissions` | Proxied sites can't use the camera, microphone, location, notifications, screen capture, USB, Bluetooth, payments and similar. Every proxied site shares one browser origin, so a permission given to one would go to all of them. List hosts in `permissionSites` (e.g. `['meet.google.com']`) to allow just those. |
 | `cleanLinks` | Removes tracking parameters (`utm_*`, `fbclid`, `gclid`, `msclkid`, YouTube's `si` and others) from addresses you open. |
-| `downloads` | Stops downloads that can run programs (`.exe`, `.msi`, `.bat`, `.apk`, `.dmg` and similar) with a warning page and a "Download anyway" button. |
+| `downloads` | Stops downloads that can run programs or install software with a warning page that names the file and its type, and a "Download anyway" button. Covers Windows (`.exe`, `.msi`, `.msix`, `.bat`, `.cmd`, `.ps1`, `.vbs`, `.scr`, `.com` and more), macOS (`.dmg`, `.pkg`, `.app`, `.command`), Linux (`.deb`, `.rpm`, `.AppImage`, `.sh`, `.run`, `.bin`), ChromeOS and Android (`.crx`, `.apk`, `.jar`), and disk images (`.iso`, `.img`). The name comes from `Content-Disposition` when there is one, else the URL path; with neither, the MIME type decides. |
+| `redirects` | Asks before a page sends you to another site on its own, without a click: script redirects, script-submitted forms, and `<meta refresh>` or `Refresh` headers. Inside your own shell the runtime posts `{ c02: 'redirect', id, url }` to the top window; reply `{ c02: 'redirect-go', id }` to the page to continue. A full-window page uses `confirm()`. |
 
 ```js
 await fetch('/c02/security', { method: 'POST', body: JSON.stringify({ downloads: false }) });
 ```
 
-When a blocked page asks for camera, microphone, screen or location, the runtime posts
+When a blocked page asks for camera, microphone, screen, location, notifications or the clipboard, the runtime posts
 `{ c02: 'permission', what }` to the top window. Your page can listen for it and offer to add
 the site to `permissionSites`. Take the host from `event.source`, not from the message.
 
