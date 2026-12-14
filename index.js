@@ -18,7 +18,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const C = require('./client/rewrite.js');
 const { CookieJar, siteOf } = require('./lib/cookies');
-const { handleProxy, handleEscaped, handleCookie, setDebug, setMemoLimit, newSecurityState, BUILD } = require('./lib/proxy');
+const { handleProxy, handleEscaped, handleCookie, setDebug, setMemoLimit, clearMemo, newSecurityState, BUILD } = require('./lib/proxy');
 const { Extensions } = require('./lib/extensions');
 const { attachWebSockets } = require('./lib/websocket');
 const { setAllowPrivate } = require('./lib/net');
@@ -186,6 +186,14 @@ function createEngine(options = {}) {
     return getPrivacy();
   }
   const getPrivacy = () => ({ fingerprint: privacy.fingerprint, cache: privacy.cache, cookies: privacy.cookies });
+  // Forgets what sites left on the server: cookies (and the settings cookies kept with cookies
+  // off) and remembered rewrites. Storage in the browser is cleared by the page that asks.
+  function clearSiteData() {
+    jar.clear();
+    settingsJar.clear();
+    clearMemo();
+    privacy.revision++;
+  }
 
   const security = {
     httpsOnly: true,
@@ -271,6 +279,16 @@ function createEngine(options = {}) {
     }
     res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     res.end(JSON.stringify(extensions.list));
+    return true;
+  }
+
+  // POST /c02/clear: Clear site data. Also tells the browser to drop its HTTP cache of this
+  // origin (only proxied sites use it; your own pages' storage is left alone).
+  function handleClear(req, res) {
+    if (req.method !== 'POST') return deny(res, 405, 'Use POST.');
+    clearSiteData();
+    res.writeHead(204, { 'clear-site-data': '"cache"', 'cache-control': 'no-store' });
+    res.end();
     return true;
   }
 
@@ -364,11 +382,16 @@ function createEngine(options = {}) {
     }
     if (pathname === '/c02/allow') return handleAllow(req, res);
     const settings =
-      pathname === '/c02/privacy' || pathname === '/c02/security' || pathname === '/c02/extensions' || (pathname === '/c02/shield' && shield);
+      pathname === '/c02/privacy' ||
+      pathname === '/c02/security' ||
+      pathname === '/c02/extensions' ||
+      pathname === '/c02/clear' ||
+      (pathname === '/c02/shield' && shield);
     if (settings && !shellRequest(req)) return deny(res, 403, 'Settings can only be changed from your own pages.');
     if (pathname === '/c02/privacy') return handleSettings(req, res, getPrivacy, setPrivacy);
     if (pathname === '/c02/security') return handleSettings(req, res, getSecurity, setSecurity);
     if (pathname === '/c02/extensions') return handleExtensions(req, res);
+    if (pathname === '/c02/clear') return handleClear(req, res);
     if (pathname === '/c02/shield' && shield) return handleShield(req, res);
     return false;
   }
@@ -401,6 +424,7 @@ function createEngine(options = {}) {
       return extensions.list;
     },
     setExtensions,
+    clearSiteData,
     build: BUILD,
     encode: (url, kind) => C.encode(url, kind),
     decode: (url) => C.decodeURL(url),

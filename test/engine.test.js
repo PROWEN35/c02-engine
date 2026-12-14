@@ -203,6 +203,19 @@ test('engine proxies, rewrites and guards requests', async (t) => {
     assert.equal(await res.text(), 'sid=abc');
     const visible = await get('/c02/cookie?url=' + encodeURIComponent(siteUrl + '/'));
     assert.equal(await visible.text(), '', 'HttpOnly cookies stay hidden from page scripts');
+
+    // Clear site data: only from your own pages, and it forgets cookies but keeps settings.
+    const fromSite = await fetch(base + '/c02/clear', { method: 'POST', headers: { referer: base + page } });
+    assert.equal(fromSite.status, 403);
+    await fromSite.text();
+    assert.equal(await (await get(engine.encode(siteUrl + '/echo-cookie'))).text(), 'sid=abc');
+    const clear = await fetch(base + '/c02/clear', { method: 'POST', headers: { referer: base + '/' } });
+    assert.equal(clear.status, 204);
+    assert.equal(clear.headers.get('clear-site-data'), '"cache"');
+    assert.equal(await (await get(engine.encode(siteUrl + '/echo-cookie'))).text(), '', 'cookies are gone');
+    assert.equal(engine.privacy.cookies, true, 'settings stay');
+    await get(page, { 'sec-fetch-dest': 'document' });
+
     engine.setPrivacy({ cookies: false });
     const cleared = await get(engine.encode(siteUrl + '/echo-cookie'));
     assert.equal(await cleared.text(), '', 'turning cookies off forgets them');

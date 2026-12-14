@@ -82,6 +82,7 @@ Your own pages can load the rewriter and register the service worker:
 | `/c02/security` | security switches (`GET` reads, `POST` changes) |
 | `/c02/allow` | the "Continue over HTTP" and "Download anyway" buttons |
 | `/c02/extensions` | extensions (`GET` reads, `POST` replaces the list) |
+| `/c02/clear` | Clear site data (`POST`) |
 | `/c02/cfg.js` | settings for proxied workers |
 | `/c02/ws` | WebSocket bridge |
 | `/c02/shield` | ad blocker state (only with a Shield) |
@@ -114,6 +115,11 @@ Returns:
 - `privacy`: the current privacy switches. `setPrivacy(changes)` changes them.
 - `security`: the current security switches. `setSecurity(changes)` changes them.
 - `extensions`: the current extensions. `setExtensions(list)` replaces them.
+- `clearSiteData()`: forgets what sites left on the server: cookies (including the settings
+  cookies kept with cookies off) and remembered rewrites. `POST /c02/clear` does the same and
+  answers with `Clear-Site-Data: "cache"` so the browser drops its HTTP cache too. Sites'
+  `localStorage`, `sessionStorage` and IndexedDB live in the browser under `c02:<site>:` keys
+  and database names; clear those from your page.
 - `jar`, `shield`, `build`.
 
 ### Privacy
