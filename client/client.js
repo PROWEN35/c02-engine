@@ -16,6 +16,7 @@
   const cfg = self.__c02cfg || {};
   // Privacy modes from the server. Without them, assume the most private ones.
   const PRIV = Object.assign({ fp: true, cookies: false, seed: 0 }, cfg.privacy || {});
+  const SEC = Object.assign({ perms: true }, cfg.security || {});
   const IS_WINDOW = typeof Window !== 'undefined' && self instanceof Window;
 
   const define = (obj, name, desc) => {
@@ -656,7 +657,7 @@
               const x = new W.XMLHttpRequest();
               x.open('GET', s, false);
               x.send();
-              const prelude = `self.__c02cfg=${JSON.stringify({ base: targetHref(), privacy: PRIV })};importScripts(${JSON.stringify(ORIGIN + '/c02/rewrite.js')},${JSON.stringify(ORIGIN + '/c02/client.js')});\n`;
+              const prelude = `self.__c02cfg=${JSON.stringify({ base: targetHref(), privacy: PRIV, security: SEC })};importScripts(${JSON.stringify(ORIGIN + '/c02/rewrite.js')},${JSON.stringify(ORIGIN + '/c02/client.js')});\n`;
               next = W.URL.createObjectURL(new W.Blob([prelude + C.rewriteJS(x.responseText)], { type: 'text/javascript' }));
             } catch {}
           } else if (!/^(?:blob|data):/i.test(s)) {
@@ -775,6 +776,75 @@
     });
     wrapAccessor(D, 'domain', () => targetURL().hostname, () => {});
     wrapAccessor(W.Node.prototype, 'baseURI', function (get) { return toTarget(get.call(this)); });
+
+    // Every proxied site shares one origin, so a permission given to one would go to all of them.
+    // The server's Permissions-Policy covers camera, location and the rest; notifications and
+    // push messages aren't part of it, so they are refused here.
+    if (SEC.perms) {
+      if (W.Notification) {
+        const denied = () => 'denied';
+        NATIVE_NAMES.set(denied, 'get permission');
+        define(W.Notification, 'permission', { enumerable: true, get: denied });
+        define(W.Notification, 'requestPermission', {
+          writable: true,
+          value: function requestPermission(callback) {
+            if (typeof callback === 'function') callback('denied');
+            return Promise.resolve('denied');
+          },
+        });
+        NATIVE_NAMES.set(W.Notification.requestPermission, 'requestPermission');
+      }
+      // A notification permission given to an allowed site belongs to the whole proxy origin,
+      // so blocked sites can't show notifications at all.
+      if (W.ServiceWorkerRegistration && W.ServiceWorkerRegistration.prototype.showNotification) {
+        define(W.ServiceWorkerRegistration.prototype, 'showNotification', {
+          writable: true,
+          value: function showNotification() {
+            return Promise.reject(new W.TypeError('No notification permission has been granted for this origin.'));
+          },
+        });
+        NATIVE_NAMES.set(W.ServiceWorkerRegistration.prototype.showNotification, 'showNotification');
+      }
+
+      // Camera, microphone, screen and location are refused by the server's Permissions-Policy.
+      // When a site asks for one, the C02 shell offers to allow it on that site.
+      const askShell = (what) => {
+        try {
+          if (W.top !== W) W.top.postMessage({ c02: 'permission', what }, ORIGIN);
+        } catch {}
+      };
+      const asking = (obj, name, what) => {
+        const real = obj && obj[name];
+        if (typeof real !== 'function') return;
+        const wrapped = {
+          [name](...args) {
+            askShell(typeof what === 'function' ? what(args[0]) : what);
+            return real.apply(this, args);
+          },
+        }[name];
+        NATIVE_NAMES.set(wrapped, name);
+        define(obj, name, { writable: true, value: wrapped });
+      };
+      const media = (c) => (c && c.video ? (c.audio ? 'camera and microphone' : 'camera') : 'microphone');
+      if (W.MediaDevices) {
+        asking(W.MediaDevices.prototype, 'getUserMedia', media);
+        asking(W.MediaDevices.prototype, 'getDisplayMedia', 'screen');
+      }
+      if (W.Geolocation) {
+        asking(W.Geolocation.prototype, 'getCurrentPosition', 'location');
+        asking(W.Geolocation.prototype, 'watchPosition', 'location');
+      }
+
+      if (W.PushManager && W.PushManager.prototype.subscribe) {
+        define(W.PushManager.prototype, 'subscribe', {
+          writable: true,
+          value: function subscribe() {
+            return Promise.reject(new W.DOMException('Permission denied', 'NotAllowedError'));
+          },
+        });
+        NATIVE_NAMES.set(W.PushManager.prototype.subscribe, 'subscribe');
+      }
+    }
 
     // document.cookie comes from the server-side jar (sync, like the real thing). With cookies
     // off the server only keeps a few settings cookies, so this stays nearly empty.
@@ -947,7 +1017,7 @@
 
     // ---------------------------------------------------------------- HTML insertion
     const injectFor = (base) =>
-      `<script data-c02>self.__c02cfg=${JSON.stringify({ base, privacy: PRIV }).replace(/</g, '\\u003c')}</script><script data-c02 src="/c02/rewrite.js"></script><script data-c02 src="/c02/client.js"></script>`;
+      `<script data-c02>self.__c02cfg=${JSON.stringify({ base, privacy: PRIV, security: SEC }).replace(/</g, '\\u003c')}</script><script data-c02 src="/c02/rewrite.js"></script><script data-c02 src="/c02/client.js"></script>`;
     const fragment = (html) => (typeof html === 'string' && html.indexOf('<') !== -1 ? C.rewriteHTML(html, baseURL(), { srcdocInject: injectFor }) : html);
     const srcdoc = (html) => C.rewriteHTML(String(html), baseURL(), { inject: injectFor(baseURL()), srcdocInject: injectFor });
     wrapAccessor(E, 'innerHTML', null, function (v, set) { return set.call(this, this.tagName === 'SCRIPT' ? C.rewriteJS(String(v)) : fragment(v)); });

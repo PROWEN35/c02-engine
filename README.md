@@ -18,6 +18,9 @@ can build on it.
   page scripts.
 - **Private by default.** No cookies, no caching and fingerprint protection, each with its
   own switch. See [Privacy](#privacy).
+- **Secure by default.** HTTPS-only, no camera, microphone or location for proxied sites,
+  tracking parameters removed from links, and a warning before files that can run programs.
+  See [Security switches](#security-switches).
 - **WebSocket bridge.**
 - **Optional ad blocking** with uBlock Origin's filter lists (network blocking, element
   hiding and scriptlets).
@@ -74,6 +77,8 @@ Your own pages can load the rewriter and register the service worker:
 | `/c02/rewrite.js`, `/c02/client.js`, `/c02/sw.js` | rewriter, page runtime, service worker |
 | `/c02/cookie` | `document.cookie` for proxied pages |
 | `/c02/privacy` | privacy switches (`GET` reads, `POST` changes) |
+| `/c02/security` | security switches (`GET` reads, `POST` changes) |
+| `/c02/allow` | the "Continue over HTTP" and "Download anyway" buttons |
 | `/c02/cfg.js` | settings for proxied workers |
 | `/c02/ws` | WebSocket bridge |
 | `/c02/shield` | ad blocker state (only with a Shield) |
@@ -93,6 +98,7 @@ These prefixes are fixed. Keep `/~` and `/c02/` free in your app.
 | `jar` | new | A `CookieJar` to share between engines. |
 | `debug` | `false` | Log failed and blocked requests (also `C02_DEBUG=1`). |
 | `privacy` | all private | `{ fingerprint, cookies, cache }`, see [Privacy](#privacy). |
+| `security` | all on | `{ httpsOnly, permissions, cleanLinks, downloads }`, see [Security switches](#security-switches). |
 
 Returns:
 
@@ -100,7 +106,8 @@ Returns:
   belongs to your app.
 - `attach(server)`: adds the WebSocket bridge. Other upgrade paths are left to you.
 - `encode(url)`: real URL to proxy path. `decode(url)` goes the other way.
-- `privacy`: the current switches. `setPrivacy(changes)` changes them.
+- `privacy`: the current privacy switches. `setPrivacy(changes)` changes them.
+- `security`: the current security switches. `setSecurity(changes)` changes them.
 - `jar`, `shield`, `build`.
 
 ### Privacy
@@ -140,6 +147,33 @@ Your time zone and IP address are not hidden.
 **With cookies off**, a few cookies that only hold display settings are still kept, such as
 the theme part of YouTube's `PREF`. Without it YouTube reloads forever. They never hold
 an ID.
+
+### Security switches
+
+All on by default:
+
+| Switch | What it does |
+| --- | --- |
+| `httpsOnly` | Opens `http://` sites over `https://`. If a site has no secure version, a page explains the risk and offers "Continue over HTTP" for that site. Local names, IP addresses and addresses with a port are left alone. |
+| `permissions` | Proxied sites can't use the camera, microphone, location, notifications, screen capture, USB, Bluetooth, payments and similar. Every proxied site shares one browser origin, so a permission given to one would go to all of them. List hosts in `permissionSites` (e.g. `['meet.google.com']`) to allow just those. |
+| `cleanLinks` | Removes tracking parameters (`utm_*`, `fbclid`, `gclid`, `msclkid`, YouTube's `si` and others) from addresses you open. |
+| `downloads` | Stops downloads that can run programs (`.exe`, `.msi`, `.bat`, `.apk`, `.dmg` and similar) with a warning page and a "Download anyway" button. |
+
+```js
+await fetch('/c02/security', { method: 'POST', body: JSON.stringify({ downloads: false }) });
+```
+
+When a blocked page asks for camera, microphone, screen or location, the runtime posts
+`{ c02: 'permission', what }` to the top window. Your page can listen for it and offer to add
+the site to `permissionSites`. Take the host from `event.source`, not from the message.
+
+Always on:
+
+- `/c02/privacy`, `/c02/security` and `/c02/shield` only take requests from your own pages,
+  not from proxied ones. A site that got past the runtime still can't turn your protections off.
+  Send these requests from a page outside `/~`, with a Referer (browsers send one by default).
+- Proxied pages send `Referrer-Policy: same-origin`, so links never leak which page you were on.
+- A page Shield blocks shows why, instead of an empty frame.
 
 ### Rewriter
 

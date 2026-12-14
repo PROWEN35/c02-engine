@@ -18,7 +18,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const C = require('./client/rewrite.js');
 const { CookieJar, siteOf } = require('./lib/cookies');
-const { handleProxy, handleEscaped, handleCookie, setDebug, BUILD } = require('./lib/proxy');
+const { handleProxy, handleEscaped, handleCookie, setDebug, newSecurityState, BUILD } = require('./lib/proxy');
 const { attachWebSockets } = require('./lib/websocket');
 const { setAllowPrivate } = require('./lib/net');
 
@@ -39,11 +39,45 @@ function sameOriginRequest(req) {
   }
 }
 
-// Keeps only the known privacy switches, as booleans.
-function pickPrivacy(input) {
+// Settings endpoints (/c02/privacy, /c02/security, /c02/shield) only take requests from your
+// own pages, never from a proxied page: every proxied site shares this origin, so a site that
+// slipped past the runtime could otherwise turn your protections off.
+function shellRequest(req) {
+  try {
+    const ref = new URL(req.headers.referer);
+    return ref.origin === req.c02Origin && !ref.pathname.startsWith('/~');
+  } catch {
+    return false;
+  }
+}
+
+// Keeps only the given boolean switches.
+const pick = (keys) => (input) => {
   const out = {};
-  for (const key of ['fingerprint', 'cache', 'cookies']) if (typeof input[key] === 'boolean') out[key] = input[key];
+  for (const key of keys) if (input && typeof input[key] === 'boolean') out[key] = input[key];
   return out;
+};
+const PRIVACY_KEYS = ['fingerprint', 'cache', 'cookies'];
+const SECURITY_KEYS = ['httpsOnly', 'permissions', 'cleanLinks', 'downloads'];
+const pickPrivacy = pick(PRIVACY_KEYS);
+const pickSwitches = pick(SECURITY_KEYS);
+// Security switches, plus permissionSites: hostnames you let use camera, mic and location.
+function pickSecurity(input) {
+  const out = pickSwitches(input);
+  if (input && Array.isArray(input.permissionSites)) {
+    const hosts = input.permissionSites.filter((h) => typeof h === 'string' && /^[a-z0-9.-]{1,253}$/i.test(h));
+    out.permissionSites = new Set(hosts.slice(0, 200).map((h) => h.toLowerCase()));
+  }
+  return out;
+}
+
+async function readBody(req, limit) {
+  let body = '';
+  for await (const chunk of req) {
+    body += chunk;
+    if (body.length > limit) break;
+  }
+  return body;
 }
 
 // Cookies that only hold a site's display settings, kept even with cookies off. Without
@@ -99,6 +133,14 @@ const deny = (res, status, text) => {
  *   generic.
  * @param {boolean} [options.privacy.cache=false] Let the browser cache proxied sites.
  * @param {boolean} [options.privacy.cookies=false] Let proxied sites set and read cookies.
+ * @param {object} [options.security] Security switches, all on by default:
+ * @param {boolean} [options.security.httpsOnly=true] Open http:// sites over https:// when possible.
+ * @param {boolean} [options.security.permissions=true] Block camera, microphone, location,
+ *   notifications and similar permissions for proxied sites.
+ * @param {boolean} [options.security.cleanLinks=true] Remove tracking parameters (utm_*, fbclid...).
+ * @param {boolean} [options.security.downloads=true] Warn before downloading files that can run programs.
+ * @param {string[]} [options.security.permissionSites=[]] Hostnames that may use camera, microphone,
+ *   location and notifications even while `permissions` blocks them everywhere else.
  */
 function createEngine(options = {}) {
   const jar = options.jar || new CookieJar();
@@ -131,6 +173,25 @@ function createEngine(options = {}) {
     return getPrivacy();
   }
   const getPrivacy = () => ({ fingerprint: privacy.fingerprint, cache: privacy.cache, cookies: privacy.cookies });
+
+  const security = {
+    httpsOnly: true,
+    permissions: true,
+    cleanLinks: true,
+    downloads: true,
+    permissionSites: new Set(),
+    ...pickSecurity(options.security),
+    ...newSecurityState(),
+  };
+  const getSecurity = () => ({
+    ...Object.fromEntries(SECURITY_KEYS.map((key) => [key, security[key]])),
+    permissionSites: [...security.permissionSites],
+  });
+  function setSecurity(changes) {
+    Object.assign(security, pickSecurity(changes));
+    privacy.revision++; // pages carry the permissions switch, so cached ones go stale
+    return getSecurity();
+  }
   const hosts = options.hosts ? new Set(options.hosts.map((h) => String(h).toLowerCase())) : null;
   if (options.allowPrivate !== undefined) setAllowPrivate(options.allowPrivate);
   if (options.debug !== undefined) setDebug(options.debug);
@@ -159,15 +220,11 @@ function createEngine(options = {}) {
   }
 
   // GET /c02/privacy -> {fingerprint, cache, cookies}; POST the same shape (any subset) to change it.
-  async function handlePrivacy(req, res) {
+  // GET /c02/security -> {httpsOnly, permissions, cleanLinks, downloads}; POST works the same way.
+  async function handleSettings(req, res, get, set) {
     if (req.method === 'POST') {
-      let body = '';
-      for await (const chunk of req) {
-        body += chunk;
-        if (body.length > 1024) break;
-      }
       try {
-        setPrivacy(JSON.parse(body));
+        set(JSON.parse(await readBody(req, 1024)));
       } catch {
         res.writeHead(400);
         res.end();
@@ -175,7 +232,32 @@ function createEngine(options = {}) {
       }
     }
     res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    res.end(JSON.stringify(getPrivacy()));
+    res.end(JSON.stringify(get()));
+    return true;
+  }
+
+  // POST /c02/allow, from the engine's own warning pages: "Continue over HTTP" and "Download
+  // anyway". It acts on the page that sent it (the Referer), so a page can only allow itself.
+  async function handleAllow(req, res) {
+    const what = new URLSearchParams(await readBody(req, 256)).get('what');
+    let page = null;
+    try {
+      const ref = new URL(req.headers.referer);
+      const d = ref.origin === req.c02Origin ? C.decodePath(ref.pathname + ref.search) : null;
+      if (d) page = new URL(d.url);
+    } catch {}
+    if (req.method !== 'POST' || !page) return deny(res, 400, 'Nothing to allow.');
+    if (what === 'download') {
+      security.downloadsAllowed.set(page.href, Date.now() + 60 * 1000);
+      if (security.downloadsAllowed.size > 100) security.downloadsAllowed.delete(security.downloadsAllowed.keys().next().value);
+    } else if (what === 'http') {
+      security.httpHosts.add(page.hostname);
+      page.protocol = 'http:';
+    } else {
+      return deny(res, 400, 'Nothing to allow.');
+    }
+    res.writeHead(303, { location: C.encode(page.href), 'cache-control': 'no-store' });
+    res.end();
     return true;
   }
 
@@ -235,14 +317,18 @@ function createEngine(options = {}) {
     if (pathname === '/c02/cfg.js') return serveWorkerConfig(req, res);
     if (!sameOriginRequest(req)) return deny(res, 403, 'This proxy only accepts requests from its own pages.');
     if (pathname.startsWith('/~')) {
-      await handleProxy(req, res, cookies, shield, privacy);
+      await handleProxy(req, res, cookies, shield, privacy, security);
       return true;
     }
     if (pathname === '/c02/cookie') {
       await handleCookie(req, res, cookies);
       return true;
     }
-    if (pathname === '/c02/privacy') return handlePrivacy(req, res);
+    if (pathname === '/c02/allow') return handleAllow(req, res);
+    const settings = pathname === '/c02/privacy' || pathname === '/c02/security' || (pathname === '/c02/shield' && shield);
+    if (settings && !shellRequest(req)) return deny(res, 403, 'Settings can only be changed from your own pages.');
+    if (pathname === '/c02/privacy') return handleSettings(req, res, getPrivacy, setPrivacy);
+    if (pathname === '/c02/security') return handleSettings(req, res, getSecurity, setSecurity);
     if (pathname === '/c02/shield' && shield) return handleShield(req, res);
     return false;
   }
@@ -267,6 +353,10 @@ function createEngine(options = {}) {
       return getPrivacy();
     },
     setPrivacy,
+    get security() {
+      return getSecurity();
+    },
+    setSecurity,
     build: BUILD,
     encode: (url, kind) => C.encode(url, kind),
     decode: (url) => C.decodeURL(url),

@@ -23,6 +23,10 @@ test('engine proxies, rewrites and guards requests', async (t) => {
       res.writeHead(200, { 'content-type': 'application/json', 'set-cookie': 'tracker=1; Path=/' });
       return res.end(JSON.stringify(req.headers));
     }
+    if (req.url === '/setup.exe') {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      return res.end('MZ');
+    }
     if (req.url === '/echo-cookie') {
       res.writeHead(200, { 'content-type': 'text/plain' });
       return res.end(req.headers.cookie || '');
@@ -103,9 +107,9 @@ test('engine proxies, rewrites and guards requests', async (t) => {
   });
 
   await t.test('privacy settings change over /c02/privacy', async () => {
-    const res = await fetch(base + '/c02/privacy', { method: 'POST', body: JSON.stringify({ cookies: true, cache: true, bogus: 1 }) });
+    const res = await fetch(base + '/c02/privacy', { method: 'POST', headers: { referer: base + '/' }, body: JSON.stringify({ cookies: true, cache: true, bogus: 1 }) });
     assert.deepEqual(await res.json(), { fingerprint: true, cache: true, cookies: true });
-    const cross = await get('/c02/privacy', { 'sec-fetch-site': 'cross-site' });
+    const cross = await get('/c02/privacy', { 'sec-fetch-site': 'cross-site', referer: base + '/' });
     assert.equal(cross.status, 403);
     await cross.text();
     const cached = await get(page, { 'sec-fetch-dest': 'document' });
@@ -114,6 +118,55 @@ test('engine proxies, rewrites and guards requests', async (t) => {
     await cached.text();
     const cfg = await (await get('/c02/cfg.js?fp=1&cookies=0&seed=7')).text();
     assert.ok(cfg.includes('{"fp":true,"cookies":false,"seed":7}'));
+  });
+
+  await t.test('settings only change from your own pages', async () => {
+    const post = (referer) => fetch(base + '/c02/security', { method: 'POST', headers: referer ? { referer } : {}, body: '{"httpsOnly":false}' });
+    for (const referer of [null, base + page, 'https://evil.test/']) {
+      const res = await post(referer);
+      assert.equal(res.status, 403, String(referer));
+      await res.text();
+    }
+    assert.equal(engine.security.httpsOnly, true);
+    const ok = await post(base + '/');
+    assert.deepEqual(await ok.json(), { httpsOnly: false, permissions: true, cleanLinks: true, downloads: true, permissionSites: [] });
+    engine.setSecurity({ httpsOnly: true });
+  });
+
+  await t.test('security headers on proxied pages', async () => {
+    const res = await get(page, { 'sec-fetch-dest': 'document' });
+    assert.equal(res.headers.get('referrer-policy'), 'same-origin');
+    assert.match(res.headers.get('permissions-policy'), /camera=()/);
+    assert.match(res.headers.get('permissions-policy'), /geolocation=()/);
+    assert.match(await res.text(), /"security":{"perms":true}/);
+    engine.setSecurity({ permissionSites: ['127.0.0.1', 'bad host!'] });
+    assert.deepEqual(engine.security.permissionSites, ['127.0.0.1']);
+    const allowed = await get(page, { 'sec-fetch-dest': 'document' });
+    assert.equal(allowed.headers.get('permissions-policy'), null, 'an allowed site gets camera and mic');
+    assert.match(await allowed.text(), /"security":{"perms":false}/);
+    engine.setSecurity({ permissionSites: [] });
+  });
+
+  await t.test('http:// navigations go to https://, tracking parameters are removed', async () => {
+    const up = await get(engine.encode('http://example.com/a?b=1'), { 'sec-fetch-dest': 'document' });
+    assert.equal(up.status, 307);
+    assert.equal(up.headers.get('location'), '/~/https/example.com/a?b=1');
+    const clean = await get(engine.encode(siteUrl + '/next?utm_source=x&a=1&fbclid=y'), { 'sec-fetch-dest': 'document' });
+    assert.equal(clean.status, 307, 'local addresses are not upgraded, but are cleaned');
+    assert.equal(clean.headers.get('location'), `/~/http/127.0.0.1:${sitePort}/next?a=1`);
+  });
+
+  await t.test('files that can run programs need a second click', async () => {
+    const exe = engine.encode(siteUrl + '/setup.exe');
+    const warn = await get(exe, { 'sec-fetch-dest': 'iframe' });
+    assert.match(await warn.text(), /Download anyway/);
+    const allow = await fetch(base + '/c02/allow', { method: 'POST', redirect: 'manual', headers: { referer: base + exe, 'content-type': 'application/x-www-form-urlencoded' }, body: 'what=download' });
+    assert.equal(allow.status, 303);
+    assert.equal(allow.headers.get('location'), exe);
+    const file = await get(exe, { 'sec-fetch-dest': 'iframe' });
+    assert.equal(await file.text(), 'MZ');
+    const again = await get(exe, { 'sec-fetch-dest': 'iframe' });
+    assert.match(await again.text(), /Download anyway/, 'allowed once only');
   });
 
   await t.test('cookies are kept server-side and sent back upstream (when allowed)', async () => {
