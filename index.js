@@ -18,7 +18,8 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const C = require('./client/rewrite.js');
 const { CookieJar, siteOf } = require('./lib/cookies');
-const { handleProxy, handleEscaped, handleCookie, setDebug, newSecurityState, BUILD } = require('./lib/proxy');
+const { handleProxy, handleEscaped, handleCookie, setDebug, setMemoLimit, newSecurityState, BUILD } = require('./lib/proxy');
+const { Extensions } = require('./lib/extensions');
 const { attachWebSockets } = require('./lib/websocket');
 const { setAllowPrivate } = require('./lib/net');
 
@@ -71,13 +72,17 @@ function pickSecurity(input) {
   return out;
 }
 
+// The request body as UTF-8 text, decoded once at the end so characters split across chunks
+// stay whole. Past `limit` bytes it stops reading (the caller's parse then fails).
 async function readBody(req, limit) {
-  let body = '';
+  const chunks = [];
+  let size = 0;
   for await (const chunk of req) {
-    body += chunk;
-    if (body.length > limit) break;
+    chunks.push(chunk);
+    size += chunk.length;
+    if (size > limit) break;
   }
-  return body;
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 // Cookies that only hold a site's display settings, kept even with cookies off. Without
@@ -141,6 +146,10 @@ const deny = (res, status, text) => {
  * @param {boolean} [options.security.downloads=true] Warn before downloading files that can run programs.
  * @param {boolean} [options.security.redirects=true] Ask before a page sends you to another site
  *   on its own (script redirects, auto-submitted forms, meta refresh), without a click.
+ * @param {string} [options.extensionsFile] Where extensions (userscripts and userstyles) are kept
+ *   between runs. Without it they last until the process stops.
+ * @param {number} [options.rewriteMemory=32] MB of rewritten scripts and styles to remember, so
+ *   big bundles aren't rewritten on every page load. 0 turns it off.
  * @param {string[]} [options.security.permissionSites=[]] Hostnames that may use camera, microphone,
  *   location and notifications even while `permissions` blocks them everywhere else.
  */
@@ -162,6 +171,8 @@ function createEngine(options = {}) {
   const cookies = {
     header: (...a) => (privacy.cookies ? jar : settingsJar).header(...a),
     visible: (...a) => (privacy.cookies ? jar : settingsJar).visible(...a),
+    // Whether pages on this URL need document.cookie synced with the server at all.
+    active: (url) => privacy.cookies || Boolean(SETTINGS_COOKIES[siteOf(url.hostname)]),
     setFromHeaders: (url, values, opts) => {
       if (privacy.cookies) jar.setFromHeaders(url, values, opts);
       else settingsJar.setFromHeaders(url, settingsOnly(url, values), opts);
@@ -195,6 +206,13 @@ function createEngine(options = {}) {
     privacy.revision++; // pages carry the permissions switch, so cached ones go stale
     return getSecurity();
   }
+  const extensions = new Extensions({ file: options.extensionsFile });
+  function setExtensions(list) {
+    extensions.set(list);
+    privacy.revision++; // cached pages carry the old extensions
+    return extensions.list;
+  }
+  if (options.rewriteMemory !== undefined) setMemoLimit(options.rewriteMemory);
   const hosts = options.hosts ? new Set(options.hosts.map((h) => String(h).toLowerCase())) : null;
   if (options.allowPrivate !== undefined) setAllowPrivate(options.allowPrivate);
   if (options.debug !== undefined) setDebug(options.debug);
@@ -236,6 +254,23 @@ function createEngine(options = {}) {
     }
     res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     res.end(JSON.stringify(get()));
+    return true;
+  }
+
+  // GET /c02/extensions -> the list; POST a full list (JSON array) to replace it.
+  async function handleExtensions(req, res) {
+    if (req.method === 'POST') {
+      const body = await readBody(req, 6 * 1024 * 1024);
+      try {
+        setExtensions(JSON.parse(body));
+      } catch {
+        res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('Not a valid extension list.');
+        return true;
+      }
+    }
+    res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+    res.end(JSON.stringify(extensions.list));
     return true;
   }
 
@@ -320,7 +355,7 @@ function createEngine(options = {}) {
     if (pathname === '/c02/cfg.js') return serveWorkerConfig(req, res);
     if (!sameOriginRequest(req)) return deny(res, 403, 'This proxy only accepts requests from its own pages.');
     if (pathname.startsWith('/~')) {
-      await handleProxy(req, res, cookies, shield, privacy, security);
+      await handleProxy(req, res, cookies, shield, privacy, security, extensions);
       return true;
     }
     if (pathname === '/c02/cookie') {
@@ -328,10 +363,12 @@ function createEngine(options = {}) {
       return true;
     }
     if (pathname === '/c02/allow') return handleAllow(req, res);
-    const settings = pathname === '/c02/privacy' || pathname === '/c02/security' || (pathname === '/c02/shield' && shield);
+    const settings =
+      pathname === '/c02/privacy' || pathname === '/c02/security' || pathname === '/c02/extensions' || (pathname === '/c02/shield' && shield);
     if (settings && !shellRequest(req)) return deny(res, 403, 'Settings can only be changed from your own pages.');
     if (pathname === '/c02/privacy') return handleSettings(req, res, getPrivacy, setPrivacy);
     if (pathname === '/c02/security') return handleSettings(req, res, getSecurity, setSecurity);
+    if (pathname === '/c02/extensions') return handleExtensions(req, res);
     if (pathname === '/c02/shield' && shield) return handleShield(req, res);
     return false;
   }
@@ -360,6 +397,10 @@ function createEngine(options = {}) {
       return getSecurity();
     },
     setSecurity,
+    get extensions() {
+      return extensions.list;
+    },
+    setExtensions,
     build: BUILD,
     encode: (url, kind) => C.encode(url, kind),
     decode: (url) => C.decodeURL(url),

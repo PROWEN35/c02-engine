@@ -17,6 +17,7 @@
   // Privacy modes from the server. Without them, assume the most private ones.
   const PRIV = Object.assign({ fp: true, cookies: false, seed: 0 }, cfg.privacy || {});
   const SEC = Object.assign({ perms: true, redirects: true }, cfg.security || {});
+  const COOKIE_SYNC_CFG = cfg.cookieSync !== false;
 
   // Approximate registrable domain ("eTLD+1"), the same rule as the server's cookie jar.
   const TWO_PART_SUFFIX = new Set(['co', 'com', 'net', 'org', 'gov', 'edu', 'ac', 'or', 'ne', 'go']);
@@ -931,12 +932,16 @@
         return '';
       }
     };
+    // cookieSync false: cookies are off and this site keeps no settings cookies, so there is
+    // nothing on the server to read or write. Each sync is a blocking request, so skip it.
+    const COOKIE_SYNC = cfg.cookieSync !== false;
     let cookieCache = typeof cfg.cookie === 'string' && W === self ? cfg.cookie : null;
     let cookieAt = cookieCache === null ? 0 : Date.now();
     wrapAccessor(
       D,
       'cookie',
       function () {
+        if (!COOKIE_SYNC) return '';
         if (Date.now() - cookieAt > 1000) {
           cookieCache = syncCookie('GET');
           cookieAt = Date.now();
@@ -944,6 +949,7 @@
         return cookieCache;
       },
       function (v) {
+        if (!COOKIE_SYNC) return;
         cookieCache = syncCookie('POST', String(v));
         cookieAt = Date.now();
       }
@@ -1089,7 +1095,7 @@
 
     // ---------------------------------------------------------------- HTML insertion
     const injectFor = (base) =>
-      `<script data-c02>self.__c02cfg=${JSON.stringify({ base, privacy: PRIV, security: SEC }).replace(/</g, '\\u003c')}</script><script data-c02 src="/c02/rewrite.js"></script><script data-c02 src="/c02/client.js"></script>`;
+      `<script data-c02>self.__c02cfg=${JSON.stringify({ base, privacy: PRIV, security: SEC, cookieSync: COOKIE_SYNC_CFG }).replace(/</g, '\\u003c')}</script><script data-c02 src="/c02/rewrite.js"></script><script data-c02 src="/c02/client.js"></script>`;
     const fragment = (html) => (typeof html === 'string' && html.indexOf('<') !== -1 ? C.rewriteHTML(html, baseURL(), { srcdocInject: injectFor }) : html);
     const srcdoc = (html) => C.rewriteHTML(String(html), baseURL(), { inject: injectFor(baseURL()), srcdocInject: injectFor });
     wrapAccessor(E, 'innerHTML', null, function (v, set) { return set.call(this, this.tagName === 'SCRIPT' ? C.rewriteJS(String(v)) : fragment(v)); });

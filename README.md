@@ -21,6 +21,8 @@ can build on it.
 - **Secure by default.** HTTPS-only, no camera, microphone or location for proxied sites,
   tracking parameters removed from links, and a warning before files that can run programs.
   See [Security switches](#security-switches).
+- **Extensions.** Your own userscripts (`.user.js`) and userstyles (CSS), injected into the
+  sites they match. See [Extensions](#extensions).
 - **WebSocket bridge.**
 - **Optional ad blocking** with uBlock Origin's filter lists (network blocking, element
   hiding and scriptlets).
@@ -79,6 +81,7 @@ Your own pages can load the rewriter and register the service worker:
 | `/c02/privacy` | privacy switches (`GET` reads, `POST` changes) |
 | `/c02/security` | security switches (`GET` reads, `POST` changes) |
 | `/c02/allow` | the "Continue over HTTP" and "Download anyway" buttons |
+| `/c02/extensions` | extensions (`GET` reads, `POST` replaces the list) |
 | `/c02/cfg.js` | settings for proxied workers |
 | `/c02/ws` | WebSocket bridge |
 | `/c02/shield` | ad blocker state (only with a Shield) |
@@ -98,7 +101,9 @@ These prefixes are fixed. Keep `/~` and `/c02/` free in your app.
 | `jar` | new | A `CookieJar` to share between engines. |
 | `debug` | `false` | Log failed and blocked requests (also `C02_DEBUG=1`). |
 | `privacy` | all private | `{ fingerprint, cookies, cache }`, see [Privacy](#privacy). |
-| `security` | all on | `{ httpsOnly, permissions, cleanLinks, downloads }`, see [Security switches](#security-switches). |
+| `security` | all on | `{ httpsOnly, permissions, cleanLinks, downloads, redirects }`, see [Security switches](#security-switches). |
+| `extensionsFile` | none | Where extensions are kept between runs (JSON). Without it they last until the process stops. |
+| `rewriteMemory` | `32` | MB of rewritten scripts and styles to remember, so big bundles aren't rewritten on every page load. Sites are still fetched every time. Kept per site, so one site can't time another's. `0` turns it off. |
 
 Returns:
 
@@ -108,6 +113,7 @@ Returns:
 - `encode(url)`: real URL to proxy path. `decode(url)` goes the other way.
 - `privacy`: the current privacy switches. `setPrivacy(changes)` changes them.
 - `security`: the current security switches. `setSecurity(changes)` changes them.
+- `extensions`: the current extensions. `setExtensions(list)` replaces them.
 - `jar`, `shield`, `build`.
 
 ### Privacy
@@ -175,6 +181,42 @@ Always on:
   Send these requests from a page outside `/~`, with a Referer (browsers send one by default).
 - Proxied pages send `Referrer-Policy: same-origin`, so links never leak which page you were on.
 - A page Shield blocks shows why, instead of an empty frame.
+
+### Extensions
+
+Extensions are userscripts and userstyles that run inside the proxied pages they match, like
+Tampermonkey or Stylus would. Chrome extensions (`.crx`) are not supported.
+
+```js
+engine.setExtensions([
+  { id: 'big-text', name: 'Bigger text', match: ['*://*.wikipedia.org/*'], css: 'body { font-size: 18px !important; }' },
+  { id: 'hello', js: '// ==UserScript==
+// @name Hello
+// @match *://example.com/*
+// ==/UserScript==
+console.log(location.href);' },
+]);
+```
+
+| Field | |
+| --- | --- |
+| `id` | `a-z`, `0-9` and `-`. One is made up if missing. |
+| `js`, `css` | The code, up to 512 KB each. |
+| `match`, `exclude` | Patterns: match patterns (`*://*.example.com/*`), globs (`https://example.com/*`), or `*` for every site. Regular expressions are not accepted, so no pattern can make the server hang. |
+| `runAt` | `document-start`, `document-end` (default) or `document-idle`. |
+| `noframes` | `true` to skip frames inside pages. |
+| `enabled` | `false` keeps it installed but off. |
+| `name`, `description`, `version`, `author`, `source`, `url` | Shown to people; not used by the engine. |
+
+A userscript header (`// ==UserScript==` with `@name`, `@match`, `@include`, `@exclude`,
+`@run-at`, `@noframes`) fills in fields you leave out. Code is injected right after the page
+runtime, each extension in its own function with its errors kept to itself. It goes through
+the rewriter, so `location` is the real site's. Of the `GM_*` APIs only `GM_addStyle` and
+`GM_info` exist. At most 50 extensions and 4 MB of code in all.
+
+Extensions can read and change everything on the sites they match, including what people
+type. `/c02/extensions` only takes requests from your own pages, like the other settings, so a
+proxied site can't add one.
 
 ### Rewriter
 

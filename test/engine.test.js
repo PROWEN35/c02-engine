@@ -28,6 +28,10 @@ test('engine proxies, rewrites and guards requests', async (t) => {
       res.writeHead(200, { 'content-type': 'text/html', refresh: '5; url=https://other.example/' });
       return res.end(`<html><head><meta http-equiv="refresh" content="0; url=${to}"></head><body></body></html>`);
     }
+    if (req.url === '/big.js') {
+      res.writeHead(200, { 'content-type': 'text/javascript' });
+      return res.end('var a = location.href;\n'.repeat(2000));
+    }
     if (req.url === '/setup.exe') {
       res.writeHead(200, { 'content-type': 'application/octet-stream' });
       return res.end('MZ');
@@ -100,6 +104,7 @@ test('engine proxies, rewrites and guards requests', async (t) => {
     assert.equal(again, '', 'Set-Cookie from the site was not kept');
     const html = await (await get(page, { 'sec-fetch-dest': 'document' })).text();
     assert.match(html, /"privacy":\{"fp":true,"cookies":false,"seed":\d+\}/);
+    assert.match(html, /"cookieSync":false/, 'no cookies to sync, so document.cookie skips the server');
   });
 
   await t.test('with cookies off, only settings cookies are kept', async () => {
@@ -184,8 +189,16 @@ test('engine proxies, rewrites and guards requests', async (t) => {
     assert.match(await again.text(), /Download anyway/, 'allowed once only');
   });
 
+  await t.test('big scripts give the same rewrite every time', async () => {
+    const big = engine.encode(siteUrl + '/big.js');
+    const first = await (await get(big, { 'sec-fetch-dest': 'script' })).text();
+    const again = await (await get(big, { 'sec-fetch-dest': 'script' })).text();
+    assert.ok(first.startsWith('var a = __c02$location.href;'));
+    assert.equal(again, first);
+  });
+
   await t.test('cookies are kept server-side and sent back upstream (when allowed)', async () => {
-    await get(page, { 'sec-fetch-dest': 'document' });
+    assert.match(await (await get(page, { 'sec-fetch-dest': 'document' })).text(), /"cookieSync":true/);
     const res = await get(engine.encode(siteUrl + '/echo-cookie'));
     assert.equal(await res.text(), 'sid=abc');
     const visible = await get('/c02/cookie?url=' + encodeURIComponent(siteUrl + '/'));
@@ -300,4 +313,94 @@ test('risky downloads are found by file name, Content-Disposition and type', () 
   assert.equal(check('https://a.test/install.sh', { 'content-type': 'text/plain', 'content-disposition': 'attachment' }).ext, 'sh');
   assert.equal(check('https://a.test/report.pdf', { 'content-type': 'application/pdf' }), null);
   assert.equal(check('https://a.test/google.com', { 'content-type': 'text/html' }), null);
+});
+
+test('extensions: matching, headers, injection and the settings lock', async (t) => {
+  const { matchesPattern, parseHeader } = require('../lib/extensions');
+  const u = (s) => new URL(s);
+  assert.ok(matchesPattern('*://*.youtube.com/*', u('https://www.youtube.com/watch?v=1')));
+  assert.ok(matchesPattern('*://*.youtube.com/*', u('https://youtube.com/')));
+  assert.ok(!matchesPattern('*://*.youtube.com/*', u('https://notyoutube.com/')));
+  assert.ok(matchesPattern('https://en.wikipedia.org/wiki/*', u('https://en.wikipedia.org/wiki/Cat')));
+  assert.ok(!matchesPattern('https://en.wikipedia.org/wiki/*', u('https://en.wikipedia.org/w/index.php')));
+  assert.ok(matchesPattern('http*://*example.com*', u('https://www.example.com/a')), 'globs');
+  assert.ok(!matchesPattern('/.*/', u('https://a.test/')), 'regex @include is not supported');
+  assert.ok(matchesPattern('*', u('https://a.test/')));
+  const slow = 'https://a.test/' + '*a'.repeat(200) + 'b';
+  const t0 = Date.now();
+  matchesPattern(slow, u('https://a.test/' + 'a'.repeat(1800)));
+  assert.ok(Date.now() - t0 < 200, 'no catastrophic backtracking');
+
+  const header = parseHeader('// ==UserScript==\n// @name  Hello ✓\n// @match *://*.example.com/*\n// @exclude *://*.example.com/private/*\n// @run-at document-start\n// @noframes\n// ==/UserScript==\nconsole.log(1)');
+  assert.equal(header.name, 'Hello ✓');
+  assert.deepEqual(header.match, ['*://*.example.com/*']);
+  assert.equal(header.runAt, 'document-start');
+  assert.equal(header.noframes, true);
+
+  const site = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html><head><title>x</title></head><body>hi</body></html>');
+  });
+  const sitePort = await listen(site);
+  let engine;
+  const server = http.createServer(async (req, res) => {
+    if (!(await engine.handle(req, res))) res.end('app');
+  });
+  const port = await listen(server);
+  const base = `http://localhost:${port}`;
+  engine = createEngine({ allowPrivate: true, hosts: [`localhost:${port}`] });
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+    site.closeAllConnections();
+    site.close();
+  });
+  const post = (body, referer) =>
+    fetch(base + '/c02/extensions', { method: 'POST', headers: referer ? { referer } : {}, body: JSON.stringify(body) });
+
+  const blocked = await post([{ js: 'alert(1)' }], base + '/~/http/127.0.0.1:' + sitePort + '/');
+  assert.equal(blocked.status, 403, 'proxied pages cannot add extensions');
+  await blocked.text();
+  const noRef = await post([{ js: 'alert(1)' }]);
+  assert.equal(noRef.status, 403);
+  await noRef.text();
+
+  const big = '// ' + '✓'.repeat(40000) + '\n';
+  const res = await post(
+    [
+      { id: 'hello', js: '// ==UserScript==\n// @name Hello\n// @match http://127.0.0.1/*\n// ==/UserScript==\nwindow.hello = location.href; // </script> stays inside\n' + big },
+      { id: 'blue', css: 'body{color:blue}</style><script>bad()</script>', match: ['*://other.test/*'] },
+      { js: '', css: '' },
+    ],
+    base + '/'
+  );
+  const list = await res.json();
+  assert.deepEqual(list.map((e) => e.id), ['hello', 'blue']);
+  assert.equal(list[0].name, 'Hello');
+  assert.ok(list[0].js.endsWith(big), 'non-ASCII code survives the trip');
+
+  const html = await (await fetch(base + engine.encode(`http://127.0.0.1:${sitePort}/`), { headers: { 'sec-fetch-dest': 'document' } })).text();
+  assert.match(html, /<script data-c02-ext="hello">/);
+  assert.ok(html.includes('window.hello = __c02$location.href'), 'extension code is rewritten');
+  assert.ok(html.includes(String.raw`<\/script> stays inside`), '</script> in code is escaped');
+  assert.ok(html.indexOf('data-c02-ext') < html.indexOf('<title>'), 'injected before page content');
+  assert.ok(!html.includes('data-c02-ext="blue"'), 'not on sites it does not match');
+
+  engine.setExtensions([{ id: 'blue', css: 'body{color:blue}</style><script>bad()</script>', match: ['*'] }]);
+  const html2 = await (await fetch(base + engine.encode(`http://127.0.0.1:${sitePort}/`), { headers: { 'sec-fetch-dest': 'document' } })).text();
+  assert.ok(html2.includes(String.raw`body{color:blue}<\/style><script>bad()`), '</style> cannot end the style early');
+  assert.ok(!html2.includes('data-c02-ext="hello"'));
+});
+
+test('extensions are kept in extensionsFile between runs', () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { Extensions } = require('../lib/extensions');
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'c02-ext-')), 'extensions.json');
+  new Extensions({ file }).set([{ id: 'keep', css: 'body{}', match: ['*://a.test/*'] }]);
+  const again = new Extensions({ file });
+  assert.deepEqual(again.list.map((e) => e.id), ['keep']);
+  assert.match(again.for(new URL('https://a.test/x')), /data-c02-ext="keep"/);
+  fs.rmSync(path.dirname(file), { recursive: true, force: true });
 });
