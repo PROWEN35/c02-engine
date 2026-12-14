@@ -1,0 +1,57 @@
+{
+  "name": "c02-engine",
+  "version": "0.1.0",
+  "description": "A web proxy engine for Node: rewrites HTML, CSS and JavaScript so whole sites run through your server, with cookies, storage, workers and WebSockets handled.",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./shield": "./lib/shield.js",
+    "./rewrite": "./client/rewrite.js",
+    "./client/*": "./client/*",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "lib/",
+    "client/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": [
+    "proxy",
+    "web-proxy",
+    "rewriter",
+    "url-rewriting",
+    "html-rewriter",
+    "service-worker",
+    "websocket",
+    "adblock"
+  ],
+  "author": "PROWEN35",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PROWEN35/c02-engine.git"
+  },
+  "homepage": "https://github.com/PROWEN35/c02-engine#readme",
+  "bugs": {
+    "url": "https://github.com/PROWEN35/c02-engine/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "ws": "^8.23.2"
+  },
+  "peerDependencies": {
+    "@ghostery/adblocker": "^2.20.3"
+  },
+  "peerDependenciesMeta": {
+    "@ghostery/adblocker": {
+      "optional": true
+    }
+  }
+}
